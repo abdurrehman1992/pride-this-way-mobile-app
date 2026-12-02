@@ -51,16 +51,32 @@ export const waitForVerificationLocation = (
 
   timer = setTimeout(() => finish(null), timeoutMs);
   try {
-    const id = Geolocation.watchPosition(acceptPosition, handleError, options);
-    watchId = id;
-    if (finished) {
-      Geolocation.clearWatch(id);
-    } else {
-      // A fresh one-shot request also helps on devices whose existing watcher
-      // suppresses stationary updates. Either source can complete the attempt.
-      Geolocation.getCurrentPosition(acceptPosition, handleError, options);
-    }
+    watchId = Geolocation.watchPosition(acceptPosition, handleError, options);
   } catch {
     finish(null);
+    return;
+  }
+  if (finished) {
+    Geolocation.clearWatch(watchId);
+    return;
+  }
+
+  // A one-shot request helps when the existing watcher suppresses stationary
+  // updates. The network provider can also return a fresh accurate fix while
+  // GPS is still waiting. Either callback must pass the same validation.
+  try {
+    Geolocation.getCurrentPosition(acceptPosition, handleError, options);
+  } catch {
+    // Keep the watcher and network request active.
+  }
+  if (!finished) {
+    try {
+      Geolocation.getCurrentPosition(acceptPosition, handleError, {
+        ...options,
+        enableHighAccuracy: false,
+      });
+    } catch {
+      // Keep the watcher and GPS request active until the bounded timeout.
+    }
   }
 });

@@ -58,9 +58,12 @@ import {
   fetchEventsByIds,
   fetchPlacesByIds,
   fetchRouteDetails,
+  fetchRoutesByIds,
   FirebaseEvent,
   FirebasePlace,
   FirebaseRoute,
+  RecommendedRoute,
+  SavedTour,
   fetchUserTourById,
   recordTourFavoritedPlace,
   saveUserTour,
@@ -86,6 +89,7 @@ import { waitForVerificationLocation } from '../../utils/verificationLocation';
 import {
   getNativeTourLocationSamples,
   getNativeTourLocationStatus,
+  checkTourNotificationProximity,
   clearTourNotificationDestination,
   setTourNotificationDestination,
   showDestinationReadyNotification,
@@ -124,6 +128,7 @@ type TourStop = {
 };
 
 type DirectionsResponse = {
+  code?: string;
   routes?: Array<{
     distance?: number;
     duration?: number;
@@ -141,6 +146,13 @@ type RouteLegMetric = {
 type RoadRoute = RouteLegMetric & {
   coordinates: Coord[];
   accessSegments: Coord[][];
+};
+
+type RouteSegmentResult = {
+  road: Coord[];
+  air: Coord[];
+  accessSegments: Coord[][];
+  metric: RouteLegMetric;
 };
 
 const routeLineLayerStyle: LineLayerStyle = {
@@ -231,7 +243,6 @@ const BACKTRACK_REROUTE_DISTANCE_METERS = 7;
 const WRONG_DIRECTION_REROUTE_DEGREES = 25;
 const MIN_PERSISTED_TRAVELLED_METERS = 3;
 const INTRACITY_ROUTE_DISTANCE_METERS = 50_000;
-const FLIGHT_ROUTE_DISTANCE_METERS = 150_000;
 const LIVE_ROUTE_REOPTIMIZE_DISTANCE_METERS = 35;
 const LIVE_ROUTE_REOPTIMIZE_MIN_INTERVAL_MS = 8_000;
 // A brief reachability failure is common while a device changes between cell
@@ -287,7 +298,30 @@ const makeAccessConnectorDots = (segments: Coord[][]): FeatureCollection<Point> 
     }),
 });
 const LIVE_ROUTE_REFRESH_MIN_INTERVAL_MS = 2_500;
+const TOUR_OPEN_TIMEOUT_MS = 12_000;
+const withTourOpenTimeout = <T,>(operation: Promise<T>): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('Tour took too long to open. Check your connection and try again.'));
+    }, TOUR_OPEN_TIMEOUT_MS);
+    operation.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 const ROUTE_RETRY_DELAY_MS = 1_500;
+const MAX_AUTOMATIC_ROUTE_RETRIES = 1;
+const isMissingTourDocumentError = (error: unknown): boolean => {
+  const code = String((error as { code?: unknown })?.code || '');
+  const message = error instanceof Error ? error.message : String(error || '');
+  return code.includes('not-found') || message.includes('No document to update');
+};
 const MAX_ACCEPTED_GPS_ACCURACY_METERS = 100;
 // A stop is complete only when both the visual proof and the live GPS check pass.
 const ALLOW_ANY_IMAGE_FOR_TESTING = false;
@@ -663,6 +697,8 @@ const MyTourStart = () => {
   const [mapReady, setMapReady] = useState(false);
   const [nativeMapReady, setNativeMapReady] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [roadSegments, setRoadSegments] = useState<[number, number][][]>([]);
   const [airSegments, setAirSegments] = useState<[number, number][][]>([]);
   const [accessSegmentsByLeg, setAccessSegmentsByLeg] = useState<Coord[][][]>([]);
@@ -670,6 +706,11 @@ const MyTourStart = () => {
   const [renderedRouteStopsKey, setRenderedRouteStopsKey] = useState('');
   const [routeGeometryVersion, setRouteGeometryVersion] = useState(0);
   const [routeRetryNonce, setRouteRetryNonce] = useState(0);
+  const [routeCalculationError, setRouteCalculationError] = useState<{
+    stopsKey: string;
+    message: string;
+  } | null>(null);
+  const [gpsFixWaitExpired, setGpsFixWaitExpired] = useState(false);
   const [completedRoadSegments, setCompletedRoadSegments] = useState<[number, number][][]>([]);
   const [completedAirSegments, setCompletedAirSegments] = useState<[number, number][][]>([]);
   const [completedAccessSegments, setCompletedAccessSegments] = useState<Coord[][]>([]);
@@ -703,9 +744,32 @@ const MyTourStart = () => {
   const [removedPlaceIds, setRemovedPlaceIds] = useState<string[]>(
     route.params?.removedPlaceIds || []
   );
+  const initialExtraPlaceIdsRef = useRef(extraPlaceIds);
+  const initialRemovedPlaceIdsRef = useRef(removedPlaceIds);
   const [startedAt, setStartedAt] = useState<string | null>(null);
+  const initialGpsFix = useMemo(() => {
+    const fix = route.params?.initialLocation;
+    const latitude = Number(fix?.latitude);
+    const longitude = Number(fix?.longitude);
+    const accuracy = Number(fix?.accuracy);
+    const timestamp = Number(fix?.timestamp);
+    const age = Date.now() - timestamp;
+    if (
+      !fix || !Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
+      !Number.isFinite(longitude) || Math.abs(longitude) > 180 ||
+      !Number.isFinite(accuracy) || accuracy <= 0 ||
+      accuracy > MAX_ACCEPTED_GPS_ACCURACY_METERS ||
+      !Number.isFinite(timestamp) || age < -5_000 ||
+      age > MAX_INITIAL_FIX_AGE_MS
+    ) return null;
+    return {
+      coordinate: [longitude, latitude] as [number, number],
+      accuracy,
+      timestamp,
+    };
+  }, [route.params?.initialLocation]);
   const [currentLocation, setCurrentLocation] = useState<[number, number] | null>(
-    null
+    initialGpsFix?.coordinate ?? null
   );
   const initialLocationUnavailable =
     route.params?.initialLocationUnavailable === true;
@@ -714,11 +778,14 @@ const MyTourStart = () => {
   );
   const [locationStatusChecked, setLocationStatusChecked] = useState(
     !tourStarted ||
+      Boolean(initialGpsFix) ||
       route.params?.initialLocationStatusChecked === true ||
       initialLocationUnavailable
   );
-  const currentLocationRef = useRef<[number, number] | null>(null);
-  const currentLocationAccuracyRef = useRef<number>(MAX_ACCEPTED_GPS_ACCURACY_METERS);
+  const currentLocationRef = useRef<[number, number] | null>(initialGpsFix?.coordinate ?? null);
+  const currentLocationAccuracyRef = useRef<number>(
+    initialGpsFix?.accuracy ?? MAX_ACCEPTED_GPS_ACCURACY_METERS
+  );
   const [displayedUserLocation, setDisplayedUserLocation] = useState<[number, number] | null>(null);
   const displayedUserLocationRef = useRef<[number, number] | null>(null);
   const lastAcceptedLocationFixRef = useRef<{
@@ -726,7 +793,7 @@ const MyTourStart = () => {
     timestamp: number;
     accuracy: number;
     speed: number | null;
-  } | null>(null);
+  } | null>(initialGpsFix ? { ...initialGpsFix, speed: null } : null);
   const lastMapLocationFixRef = useRef<{
     coordinate: [number, number];
     timestamp: number;
@@ -749,6 +816,15 @@ const MyTourStart = () => {
   useEffect(() => {
     currentLocationRef.current = currentLocation;
   }, [currentLocation]);
+
+  useEffect(() => {
+    if (!tourStarted || currentLocation) {
+      setGpsFixWaitExpired(false);
+      return;
+    }
+    const timer = setTimeout(() => setGpsFixWaitExpired(true), 12_000);
+    return () => clearTimeout(timer);
+  }, [currentLocation, tourStarted]);
 
   useEffect(() => {
     if (!currentLocation || displayedUserLocationRef.current) return;
@@ -1157,6 +1233,7 @@ const MyTourStart = () => {
   }, []);
 
   useFocusEffect(useCallback(() => {
+    if (Platform.OS !== 'android') return;
     const subscription = subscribeToDeviceHeading((heading) => {
       setDeviceHeading((current) =>
         current === null ? heading : smoothHeading(current, heading, 0.28)
@@ -1164,6 +1241,40 @@ const MyTourStart = () => {
     });
     return () => subscription.remove();
   }, []));
+
+  const lastIOSMapFixTimestampRef = useRef(0);
+  const handleIOSMapLocation = useCallback<
+    NonNullable<React.ComponentProps<typeof Mapbox.UserLocation>['onUpdate']>
+  >(({ coords, timestamp }) => {
+    const { heading, latitude, longitude, accuracy, speed } = coords;
+    if (typeof heading === 'number' && heading >= 0 && heading < 360) {
+      setDeviceHeading((current) =>
+        current === null ? heading : smoothHeading(current, heading, 0.28)
+      );
+    }
+
+    // Compass callbacks repeat the last GPS fix. Keep the compass live even
+    // when the phone is stationary, but process each position only once.
+    if (
+      typeof timestamp !== 'number' ||
+      timestamp <= lastIOSMapFixTimestampRef.current ||
+      !isFreshGpsPosition({ timestamp }) ||
+      !Number.isFinite(latitude) ||
+      !Number.isFinite(longitude) ||
+      typeof accuracy !== 'number' ||
+      !Number.isFinite(accuracy) ||
+      accuracy <= 0 ||
+      accuracy > MAX_ACCEPTED_GPS_ACCURACY_METERS
+    ) return;
+
+    lastIOSMapFixTimestampRef.current = timestamp;
+    setLocationStatusChecked(true);
+    nativeLocationDisabledRef.current = false;
+    locationBlockedOnEntryRef.current = false;
+    locationUnavailableErrorsRef.current = 0;
+    setLocationUnavailable(false);
+    applyLiveLocationFix([longitude, latitude], { accuracy, timestamp, speed });
+  }, [applyLiveLocationFix]);
 
   useEffect(() => {
     if (!tourStarted) return;
@@ -1193,6 +1304,9 @@ const MyTourStart = () => {
   const lastRouteRequestStopsKeyRef = useRef('');
   const offRouteEvidenceRef = useRef({ count: 0, lastFixAt: 0, locationKey: '' });
   const routeRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const routeRetryAttemptsRef = useRef(0);
+  const routeRetryExhaustedStopsKeyRef = useRef('');
+  const futureRouteCacheRef = useRef<Map<string, RouteSegmentResult>>(new Map());
   const routeScreenMountedRef = useRef(true);
 
   useEffect(() => {
@@ -1318,6 +1432,7 @@ const MyTourStart = () => {
       // Mapbox routes; a straight-line visual fallback is never produced.
       const motorwayAttempts = excludeMotorway ? [true, false] : [false];
       const hasOriginBearing = Number.isFinite(options.originBearing);
+      let lastFailure = 'No usable route';
       const attempts = hasOriginBearing
         ? [
           ...motorwayAttempts.map((shouldExcludeMotorway) => ({
@@ -1362,13 +1477,13 @@ const MyTourStart = () => {
                   : {}),
                 ...(shouldExcludeMotorway ? { exclude: 'motorway' } : {}),
               },
-              timeout: 6_000,
+              timeout: 7_000,
             }
           );
 
           const routeResult = data.routes?.[0];
           const routedCoordinates = routeResult?.geometry?.coordinates;
-          if (routedCoordinates && routedCoordinates.length >= 2) {
+          if (isRenderableRouteSegment(routedCoordinates)) {
             // Directions already returns points snapped to the driveable
             // network. Keep that road geometry intact: joining it directly
             // to a building/pin creates a misleading red road through walls.
@@ -1397,10 +1512,21 @@ const MyTourStart = () => {
                 Math.max(60, fallbackDistance / (30_000 / 3600)),
             };
           }
-        } catch {
+          lastFailure = data.code || 'No usable geometry';
+        } catch (error) {
+          const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+          lastFailure = status ? `HTTP ${status}` : axios.isAxiosError(error)
+            ? error.code || 'Network error'
+            : 'Directions error';
+          // Changing route constraints cannot repair an invalid token or a
+          // rate limit. Avoid sending more requests for the same leg.
+          if (status === 401 || status === 403 || status === 429) break;
           // Try the unconstrained road request below when available. The
           // route owner schedules a quiet retry if every attempt fails.
         }
+      }
+      if (__DEV__) {
+        console.warn('[TourRoute] Driving leg unavailable', { from, to, reason: lastFailure });
       }
       return null;
     },
@@ -1415,31 +1541,22 @@ const MyTourStart = () => {
         originBearing?: number | null;
         originRadiusMeters?: number | null;
       } = {},
-    ): Promise<{
-      road: Coord[];
-      air: Coord[];
-      accessSegments: Coord[][];
-      metric: RouteLegMetric;
-    }> => {
+    ): Promise<RouteSegmentResult> => {
       const distance = distanceMetersBetween(from, to);
 
-      // Mapbox driving cannot connect different continents (for example an
-      // iOS simulator in the USA to a Lahore tour). Avoid a guaranteed slow
-      // failure and show that long transfer as a flight leg immediately.
-      // Once the user reaches the destination region, all local legs remain
-      // normal road routes and 50km+ road legs may use motorways.
-      if (distance >= FLIGHT_ROUTE_DISTANCE_METERS) {
+      // Two separate stops can share an entrance/pin. There is no journey to
+      // ask Directions for in that case, but the leg is still complete.
+      if (distance < 1) {
         return {
-          road: [],
-          air: [from, to],
+          road: [from, to],
+          air: [],
           accessSegments: [],
-          metric: {
-            distanceMeters: distance,
-            durationSeconds: Math.max(60, distance / (700_000 / 3600)),
-          },
+          metric: { distanceMeters: 0, durationSeconds: 0 },
         };
       }
 
+      // Distance alone cannot tell whether two places have a road connection.
+      // Ask Directions even for long journeys and let failures be retried.
       const road = await fetchRoadSegment(from, to, options);
       return road
         ? {
@@ -1461,6 +1578,27 @@ const MyTourStart = () => {
     [fetchRoadSegment]
   );
 
+  const fetchFutureRouteSegment = useCallback(async (
+    from: Coord,
+    to: Coord,
+  ): Promise<RouteSegmentResult> => {
+    const key = `${from[0].toFixed(6)},${from[1].toFixed(6)};${to[0].toFixed(6)},${to[1].toFixed(6)}`;
+    const cached = futureRouteCacheRef.current.get(key);
+    if (cached) return cached;
+
+    const result = await fetchRouteSegment(from, to);
+    if (isRenderableRouteSegment(result.road) || isRenderableRouteSegment(result.air)) {
+      // Reuse successful stop-to-stop legs when another leg fails or the stop
+      // order changes. Keep the cache small for long tours.
+      if (futureRouteCacheRef.current.size >= 32) {
+        const oldestKey = futureRouteCacheRef.current.keys().next().value;
+        if (oldestKey) futureRouteCacheRef.current.delete(oldestKey);
+      }
+      futureRouteCacheRef.current.set(key, result);
+    }
+    return result;
+  }, [fetchRouteSegment]);
+
   const buildRouteSegments = useCallback(
     async (lineStops: [number, number][]) => {
       if (lineStops.length < 2) {
@@ -1475,7 +1613,9 @@ const MyTourStart = () => {
       const results = await Promise.all(
         lineStops.slice(0, -1).map(async (from, i) => {
           const to = lineStops[i + 1] as [number, number];
-          return fetchRouteSegment(from as Coord, to);
+          return i === 0
+            ? fetchRouteSegment(from as Coord, to)
+            : fetchFutureRouteSegment(from as Coord, to);
         })
       );
 
@@ -1490,15 +1630,14 @@ const MyTourStart = () => {
       );
 
       return {
-        // A straight line is used only for an explicit long-distance flight
-        // leg, never as a fallback for a failed local road request.
+        // Never replace a failed road request with a misleading straight line.
         road,
         air,
         accessSegmentsByLeg: results.map(({ accessSegments }) => accessSegments),
         metrics: results.map(({ metric }) => metric),
       };
     },
-    [fetchRouteSegment]
+    [fetchFutureRouteSegment, fetchRouteSegment]
   );
 
   const routeId = route.params?.routeId;
@@ -1538,22 +1677,103 @@ const MyTourStart = () => {
 
   useEffect(() => {
     if (!routeId) {
+      setLoadError('This tour has no route. Please return to My Tours and try again.');
+      setLoading(false);
       return;
     }
 
+    let cancelled = false;
     setLoading(true);
+    setLoadError(null);
 
-    Promise.all([
-      fetchRouteDetails({
+    const loadTourData = async (): Promise<{
+      data: RecommendedRoute;
+      savedTour: SavedTour | null;
+      savedPlaces: FirebasePlace[];
+      savedEvents: FirebaseEvent[];
+    }> => {
+      // Navigation params identify the tour being opened. Component state can
+      // still contain the previous tour when React Navigation reuses this
+      // screen, so never fall back to its old document ID.
+      const requestedTourId: string | null = route.params?.tourId ?? null;
+      const cachedTour: SavedTour | undefined = route.params?.initialSavedTour;
+      const cachedDetails: RecommendedRoute | undefined = route.params?.initialRouteDetails;
+      const canUseCache = Boolean(
+        loadAttempt === 0 &&
+        requestedTourId &&
+        cachedTour?.id === requestedTourId &&
+        cachedTour.route_id === routeId &&
+        cachedDetails?.route.id === routeId
+      );
+      // The card is only a UI snapshot. A tour deleted on another device may
+      // still be in that snapshot, so verify its document before using it or
+      // writing progress back to the old ID.
+      const savedTour: SavedTour | null = await fetchUserTourById(requestedTourId);
+
+      if (savedTour) {
+        const placeIdsInOrder = [...savedTour.all_places]
+          .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+          .map((item) => item.place_id)
+          .filter((id): id is string => Boolean(id));
+        const eventIds = Array.from(new Set([
+          ...savedTour.all_places.map((item) => item.event_id),
+          ...(savedTour.event_ids || []),
+        ].filter((id): id is string => Boolean(id))));
+        const cacheMatchesSavedTour = canUseCache &&
+          cachedTour?.updatedAt === savedTour.updatedAt;
+        const [savedPlaces, savedEvents, routes] = cacheMatchesSavedTour && cachedDetails
+          ? [
+              sortPlacesByIdOrder(
+                cachedDetails.places.filter((place) => placeIdsInOrder.includes(place.id)),
+                placeIdsInOrder,
+              ),
+              cachedDetails.events.filter((event) => eventIds.includes(event.id)),
+              [cachedDetails.route],
+            ] as [FirebasePlace[], FirebaseEvent[], FirebaseRoute[]]
+          : await Promise.all([
+              fetchPlacesByIds(placeIdsInOrder).then((places) =>
+                sortPlacesByIdOrder(places, placeIdsInOrder)),
+              fetchEventsByIds(eventIds),
+              fetchRoutesByIds([routeId]),
+            ]);
+        const routeForTour = routes[0] || {
+          id: routeId,
+          name: savedTour.title || routeName || 'Tour Route',
+          city_name: savedTour.city_name,
+          country: savedTour.country,
+        };
+
+        return {
+          data: {
+            route: routeForTour,
+            places: savedPlaces,
+            events: savedEvents,
+            favoritePlace: null,
+            favoritePlaces: [],
+            matchedTagCount: 0,
+          },
+          savedTour,
+          savedPlaces,
+          savedEvents,
+        };
+      }
+
+      if (requestedTourId) {
+        throw new Error('This saved tour is no longer available. Return to My Tours and refresh the list.');
+      }
+
+      const data = await fetchRouteDetails({
         routeId,
         userId: user?.id,
-        extraPlaceIds,
-        removedPlaceIds,
-      }),
-      fetchUserTourById(route.params?.tourId || tourId || null),
-    ])
-      .then(async ([data, savedTour]) => {
-        if (!data) {
+        extraPlaceIds: initialExtraPlaceIdsRef.current,
+        removedPlaceIds: initialRemovedPlaceIdsRef.current,
+      });
+      return { data, savedTour: null, savedPlaces: [], savedEvents: [] };
+    };
+
+    withTourOpenTimeout(loadTourData())
+      .then(({ data, savedTour, savedPlaces, savedEvents }) => {
+        if (cancelled) {
           return;
         }
 
@@ -1570,31 +1790,6 @@ const MyTourStart = () => {
         > = {};
 
         if (savedTour) {
-          const placeIdsInOrder = [...savedTour.all_places]
-            .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-            .map((item) => item.place_id)
-            .filter((id): id is string => Boolean(id));
-          const savedPlaces = sortPlacesByIdOrder(
-            await fetchPlacesByIds(placeIdsInOrder),
-            placeIdsInOrder
-          );
-
-          // Extract events from all_places (new merged structure)
-          const eventEntries = savedTour.all_places
-            .filter((item: any) => item.event_id)
-            .sort((a: any, b: any) => (a.order ?? 0) - (b.order ?? 0));
-
-          // If no events in all_places (legacy data), try to fetch from top-level event_ids field
-          let savedEvents: FirebaseEvent[] = [];
-          const eventIdsFromEntries = eventEntries.map((entry: any) => entry.event_id);
-          const remainingEventIds = (savedTour.event_ids || []).filter(
-            (id) => !eventIdsFromEntries.includes(id)
-          );
-          const allEventIds = [...eventIdsFromEntries, ...remainingEventIds];
-          if (allEventIds.length > 0) {
-            savedEvents = await fetchEventsByIds(allEventIds);
-          }
-
           nextDetails = {
             ...data,
             // Saved tour is authoritative. Do NOT re-merge with route template
@@ -1654,7 +1849,18 @@ const MyTourStart = () => {
           setIsCompletedTour(wasCompleted);
           setTourId(savedTour.id);
           setStartedAt(savedTour.startedAt || null);
-          setIsEdited(savedTour.isEdited || isEdited);
+          setIsEdited((previous) => savedTour.isEdited || previous);
+        } else {
+          // A new route may reuse this screen instance after an older tour was
+          // deleted. Clear its document ID and progress before any autosave.
+          tourIdRef.current = null;
+          setTourId(null);
+          setSavedTourOrder(null);
+          setTourStarted(Boolean(route.params?.autoStart));
+          setIsPausedTour(false);
+          setIsCompletedTour(false);
+          setStartedAt(null);
+          setIsEdited(Boolean(route.params?.isEdited));
         }
 
         setPlaceProgress(nextProgress);
@@ -1688,7 +1894,7 @@ const MyTourStart = () => {
 
         // Extract route order from all_places using the order field
         const savedRouteOrder: string[] = [];
-        (savedTour?.all_places || [])
+        [...(savedTour?.all_places || [])]
           .sort((a: any, b: any) => (a.order || 0) - (b.order || 0))
           .forEach((item: any) => {
             if (item.place_id) {
@@ -1733,8 +1939,21 @@ const MyTourStart = () => {
           setSavedTourOrder(stops.map((stop) => stop.id));
         }
       })
-      .finally(() => setLoading(false));
-  }, [route.params?.autoStart, route.params?.tourId, routeId, tourId, user?.id]);
+      .catch((error) => {
+        if (!cancelled) {
+          setLoadError(error instanceof Error ? error.message : 'Unable to open this tour. Please try again.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [route.params?.autoStart, route.params?.tourId, route.params?.initialSavedTour,
+    route.params?.initialRouteDetails, routeId, routeName, user?.id,
+    loadAttempt]);
 
   useEffect(() => {
     const addedPlaceId = route.params?.addedPlaceId;
@@ -2071,18 +2290,6 @@ const MyTourStart = () => {
       return undefined;
     }
 
-    // Driving optimization has no valid result when the device and every
-    // stop are in disconnected regions/continents. Route rendering handles
-    // that first transfer separately as a flight leg.
-    const nearestDistance = Math.min(
-      ...optimizationRequest.stops.map((stop) =>
-        distanceMetersBetween(optimizationRequest.anchor, stop.coordinate)
-      )
-    );
-    if (nearestDistance >= FLIGHT_ROUTE_DISTANCE_METERS) {
-      return undefined;
-    }
-
     const coords = [
       optimizationRequest.anchor,
       ...optimizationRequest.stops.map((stop) => stop.coordinate),
@@ -2382,8 +2589,13 @@ const MyTourStart = () => {
           pendingEditSaveRef.current = false;
           lastSavedRouteOrderKeyRef.current = routeOrderKey;
         }
-      } catch {
-        // Preserve pending flag so we can retry later.
+      } catch (error) {
+        if (isMissingTourDocumentError(error)) {
+          pendingEditSaveRef.current = false;
+          setLoadError('This saved tour was removed on another device. Return to My Tours and refresh the list.');
+        } else if (__DEV__) {
+          console.warn('[TourSave] Could not save tour:', error);
+        }
       } finally {
         pendingSaveInProgressRef.current = false;
       }
@@ -2453,13 +2665,16 @@ const MyTourStart = () => {
     if (!routeDetails || !user?.id) return;
     if (pendingSaveInProgressRef.current) return;
 
-    const routeOrderKey = orderedNavigableStops.map((stop) => stop.id).join(',');
+    // Compare like with like: the saved key includes visited stops too.
+    // Comparing only pending stops made every GPS render look like an edit
+    // after the first visit and repeatedly wrote the same tour to Firestore.
+    const routeOrderKey = allStopsForPersistence.map((stop) => stop.id).join(',');
     if (!routeOrderKey) return;
     if (routeOrderKey === lastSavedRouteOrderKeyRef.current) return;
 
     pendingEditSaveRef.current = true;
   }, [
-    orderedNavigableStops,
+    allStopsForPersistence,
     routeDetails,
     tourStarted,
     isPausedTour,
@@ -2469,13 +2684,20 @@ const MyTourStart = () => {
   // Persist to Firestore after tourStops updates from AddLocations
   useEffect(() => {
     if (!pendingEditSaveRef.current || !routeDetails || !user?.id) return;
+    if (pendingSaveInProgressRef.current) return;
     pendingEditSaveRef.current = false;
+    pendingSaveInProgressRef.current = true;
 
     const placesToSave =
       orderedPlacesForSave.length > 0
         ? orderedPlacesForSave
         : tourStops.map((s) => s.place!).filter(Boolean);
-    if (placesToSave.length === 0) return;
+    if (placesToSave.length === 0) {
+      pendingSaveInProgressRef.current = false;
+      return;
+    }
+
+    const routeOrderKey = allStopsForPersistence.map((stop) => stop.id).join(',');
 
     const debugNavigableRoute = allStopsForPersistence.map((stop, i) => ({
       order: i + 1,
@@ -2513,8 +2735,23 @@ const MyTourStart = () => {
       })),
       allPlacesAndEvents: buildAllPlacesArray(allStopsForPersistence),
     })
-      .then((savedId) => { if (savedId !== tourId) setTourId(savedId); })
-      .catch(() => { });
+      .then((savedId) => {
+        lastSavedRouteOrderKeyRef.current = routeOrderKey;
+        tourIdRef.current = savedId;
+        if (savedId !== tourId) setTourId(savedId);
+      })
+      .catch((error) => {
+        if (isMissingTourDocumentError(error)) {
+          pendingEditSaveRef.current = false;
+          setLoadError('This saved tour was removed on another device. Return to My Tours and refresh the list.');
+        } else {
+          pendingEditSaveRef.current = true;
+          if (__DEV__) console.warn('[TourSave] Could not save tour:', error);
+        }
+      })
+      .finally(() => {
+        pendingSaveInProgressRef.current = false;
+      });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tourStops, orderedPlacesForSave]);
 
@@ -2672,13 +2909,31 @@ const MyTourStart = () => {
 
   const destinationNotificationStopRef = useRef<string | null>(null);
   useEffect(() => {
-    if (Platform.OS !== 'ios') return;
     if (!tourStarted || !nearestPendingStop || !currentLocation) {
       destinationNotificationStopRef.current = null;
       return;
     }
 
     const distance = distanceMetersBetween(currentLocation, nearestPendingStop.coordinate);
+    if (Platform.OS === 'android') {
+      if (distance > VISIT_DISTANCE_THRESHOLD_METERS) return;
+
+      // The native service covers background movement. Feed it the screen's
+      // fresh GPS fixes too, since Android can delay a service callback while
+      // the user stands still. Both paths share one native entered flag.
+      const arrivalFix = [lastAcceptedLocationFixRef.current, lastMapLocationFixRef.current]
+        .sort((left, right) => (right?.timestamp ?? 0) - (left?.timestamp ?? 0))
+        .find((fix) => fix &&
+          Date.now() - fix.timestamp <= MAX_INITIAL_FIX_AGE_MS &&
+          fix.accuracy <= MAX_ACCEPTED_GPS_ACCURACY_METERS &&
+          distanceMetersBetween(fix.coordinate, currentLocation) <= 5);
+      if (arrivalFix) {
+        checkTourNotificationProximity(arrivalFix);
+      }
+      return;
+    }
+
+    if (Platform.OS !== 'ios') return;
     if (distance <= VISIT_DISTANCE_THRESHOLD_METERS &&
       destinationNotificationStopRef.current !== nearestPendingStop.id) {
       destinationNotificationStopRef.current = nearestPendingStop.id;
@@ -2820,6 +3075,11 @@ const MyTourStart = () => {
           }
         },
         (error) => {
+          if (Number(error?.code) === 1) {
+            setLocationStatusChecked(true);
+            setLocationUnavailable(true);
+            return;
+          }
           // Android can emit POSITION_UNAVAILABLE during a normal cold-GPS
           // fix. Do not pause on one transient callback; require repeated
           // failures while the tour is active before treating it as disabled.
@@ -3073,6 +3333,12 @@ const MyTourStart = () => {
   );
 
   useEffect(() => {
+    setRouteCalculationError(null);
+    routeRetryAttemptsRef.current = 0;
+    routeRetryExhaustedStopsKeyRef.current = '';
+  }, [pendingRouteStopsKey]);
+
+  useEffect(() => {
     const hasCompletedTour = orderedPlaceStops.length > 0 && orderedRemainingStops.length === 0;
     latestRouteStopsKeyRef.current = pendingRouteStopsKey;
 
@@ -3272,6 +3538,15 @@ const MyTourStart = () => {
       return;
     }
 
+    // After bounded automatic retries, wait for an explicit Retry tap. GPS
+    // updates otherwise restart the same failed future legs indefinitely.
+    if (
+      routeRetryExhaustedStopsKeyRef.current === pendingRouteStopsKey &&
+      !needsOffRouteRefresh
+    ) {
+      return;
+    }
+
     const inFlight = routeRequestInFlightRef.current;
     // A tour can receive a better native GPS fix while its initial/full
     // Directions request is still loading. That request is anchored to the
@@ -3372,16 +3647,24 @@ const MyTourStart = () => {
     };
     lastRouteRequestAtRef.current = now;
     lastRouteRequestStopsKeyRef.current = pendingRouteStopsKey;
-    const scheduleRetry = (delay = ROUTE_RETRY_DELAY_MS) => {
+    const scheduleRetry = (delay?: number, countFailure = true): boolean => {
+      if (countFailure && routeRetryAttemptsRef.current >= MAX_AUTOMATIC_ROUTE_RETRIES) {
+        routeRetryExhaustedStopsKeyRef.current = pendingRouteStopsKey;
+        return false;
+      }
+      if (countFailure) routeRetryAttemptsRef.current += 1;
       if (routeRetryTimerRef.current) {
         clearTimeout(routeRetryTimerRef.current);
       }
+      const retryDelay = delay ?? ROUTE_RETRY_DELAY_MS *
+        2 ** Math.max(0, routeRetryAttemptsRef.current - 1);
       routeRetryTimerRef.current = setTimeout(() => {
         routeRetryTimerRef.current = null;
         if (routeScreenMountedRef.current) {
           setRouteRetryNonce((value) => value + 1);
         }
-      }, delay);
+      }, retryDelay);
+      return true;
     };
 
     const requestIsCurrent = () =>
@@ -3473,7 +3756,14 @@ const MyTourStart = () => {
             !isRenderableRouteSegment(activeLeg.road) &&
             !isRenderableRouteSegment(activeLeg.air)
           ) {
-            scheduleRetry();
+            if (requestIsCurrent()) {
+              if (!scheduleRetry()) {
+                setRouteCalculationError({
+                  stopsKey: pendingRouteStopsKey,
+                  message: 'Unable to calculate the road route. Please retry.',
+                });
+              }
+            }
             return;
           }
           const liveLocationAfterRequest = currentLocationRef.current;
@@ -3504,7 +3794,7 @@ const MyTourStart = () => {
               liveProjection.point
             );
             if (liveDistanceFromReturnedRoute >= accuracyAwareRerouteDistance) {
-              scheduleRetry(0);
+              scheduleRetry(0, false);
               return;
             }
           }
@@ -3516,24 +3806,43 @@ const MyTourStart = () => {
           // Start all road calls together, but do not make the active route
           // wait for every future leg. As soon as user -> next stop resolves,
           // render it and let the remaining legs finish in the background.
-          const segmentRequests = lineStops.slice(0, -1).map((from, index) =>
-            fetchRouteSegment(
-              from as [number, number],
-              lineStops[index + 1] as [number, number],
-              index === 0
-                ? {
-                  originBearing: requestMovementHeading,
-                  originRadiusMeters: requestOriginRadius,
-                }
-                : undefined,
-            )
-          );
+          const segmentRequests = lineStops.slice(0, -1).map((from, index) => {
+            const to = lineStops[index + 1] as Coord;
+            if (index > 0) {
+              return fetchFutureRouteSegment(from as Coord, to);
+            }
+            if (
+              routeMatchesCurrentStops &&
+              !needsOffRouteRefresh &&
+              (isRenderableRouteSegment(currentRoadSegments[0]) ||
+                isRenderableRouteSegment(currentAirSegments[0])) &&
+              currentMetrics[0]
+            ) {
+              return Promise.resolve({
+                road: currentRoadSegments[0] || [],
+                air: currentAirSegments[0] || [],
+                accessSegments: currentAccessByLeg[0] || [],
+                metric: currentMetrics[0],
+              });
+            }
+            return fetchRouteSegment(from as Coord, to, {
+              originBearing: requestMovementHeading,
+              originRadiusMeters: requestOriginRadius,
+            });
+          });
           const activeLeg = await segmentRequests[0];
           const hasActiveSegment =
             isRenderableRouteSegment(activeLeg.road) ||
             isRenderableRouteSegment(activeLeg.air);
           if (!hasActiveSegment || !requestIsCurrent()) {
-            if (requestIsCurrent()) scheduleRetry();
+            if (requestIsCurrent()) {
+              if (!scheduleRetry()) {
+                setRouteCalculationError({
+                  stopsKey: pendingRouteStopsKey,
+                  message: 'Unable to calculate the road route. Please retry.',
+                });
+              }
+            }
             return;
           }
 
@@ -3577,6 +3886,9 @@ const MyTourStart = () => {
                 [activeLeg.accessSegments],
               );
             }
+            setRouteCalculationError(null);
+            routeRetryAttemptsRef.current = 0;
+            routeRetryExhaustedStopsKeyRef.current = '';
             return;
           }
 
@@ -3615,28 +3927,68 @@ const MyTourStart = () => {
             isRenderableRouteSegment(nextRoad[index]) ||
             isRenderableRouteSegment(nextAir[index])
           ).every(Boolean);
+        if (__DEV__ && !routeIsComplete && requestIsCurrent()) {
+          const missingLegs = Array.from({ length: expectedLegCount }, (_, index) => index)
+            .filter((index) =>
+              !isRenderableRouteSegment(nextRoad[index]) &&
+              !isRenderableRouteSegment(nextAir[index])
+            );
+          console.warn('[TourRoute] Incomplete tour route', {
+            missingLegs,
+            expectedLegCount,
+            receivedLegCount: nextRoad.length,
+            stopsKey: pendingRouteStopsKey,
+          });
+        }
 
         // A partial replacement must never erase a previously valid route.
         // Keep the old geometry and retry until the complete new sequence is
         // available. Initial route loading may still reveal legs progressively.
         if (!routeMatchesCurrentStops && hasDisplayedRoute && !routeIsComplete) {
-          scheduleRetry();
+          if (!requestIsCurrent()) return;
+          if (!scheduleRetry()) {
+            setRouteCalculationError({
+              stopsKey: pendingRouteStopsKey,
+              message: 'Some tour legs could not be routed. Please retry.',
+            });
+          }
           return;
         }
 
         if (!commitRoute(nextRoad, nextAir, nextMetrics, nextAccessByLeg)) {
           if (!requestIsCurrent()) return;
-          scheduleRetry();
+          if (!scheduleRetry()) {
+            setRouteCalculationError({
+              stopsKey: pendingRouteStopsKey,
+              message: 'Unable to calculate the road route. Please retry.',
+            });
+          }
           return;
         }
 
         if (!routeIsComplete) {
-          scheduleRetry();
+          if (!scheduleRetry()) {
+            setRouteCalculationError({
+              stopsKey: pendingRouteStopsKey,
+              message: 'Some tour legs could not be routed. Please retry.',
+            });
+          }
+        } else {
+          setRouteCalculationError(null);
+          routeRetryAttemptsRef.current = 0;
+          routeRetryExhaustedStopsKeyRef.current = '';
         }
       } catch {
         // Never erase the last valid road geometry on a transient Mapbox or
         // network failure. Retry quietly; the existing route stays usable.
-        scheduleRetry();
+        if (requestIsCurrent()) {
+          if (!scheduleRetry()) {
+            setRouteCalculationError({
+              stopsKey: pendingRouteStopsKey,
+              message: 'Unable to calculate the road route. Please retry.',
+            });
+          }
+        }
       } finally {
         if (routeRequestInFlightRef.current?.id === requestId) {
           routeRequestInFlightRef.current = null;
@@ -3649,6 +4001,7 @@ const MyTourStart = () => {
     buildRouteSegments,
     currentLocation,
     fetchRouteSegment,
+    fetchFutureRouteSegment,
     hasVisitedProgress,
     locationUnavailable,
     orderedPlaceStops,
@@ -4155,6 +4508,15 @@ const MyTourStart = () => {
       return null;
     }
 
+    // A partial route cannot produce a trustworthy total time or distance.
+    if (
+      roadSegments.length !== pendingNavigableStops.length ||
+      Array.from({ length: pendingNavigableStops.length }, (_, index) =>
+        isRenderableRouteSegment(roadSegments[index]) ||
+        isRenderableRouteSegment(airSegments[index])
+      ).some((hasLeg) => !hasLeg)
+    ) return null;
+
     const activeRoad = isRenderableRouteSegment(roadSegments[0])
       ? roadSegments[0]
       : null;
@@ -4205,11 +4567,41 @@ const MyTourStart = () => {
   }, [
     airSegments,
     currentLocation,
+    pendingNavigableStops.length,
     roadSegments,
     routeGeometryMatchesCurrentStops,
     routeLegMetrics,
     tourStarted,
   ]);
+
+  const retryRouteCalculation = useCallback(async () => {
+    setRouteCalculationError(null);
+    routeRetryAttemptsRef.current = 0;
+    routeRetryExhaustedStopsKeyRef.current = '';
+    if (!currentLocationRef.current) {
+      setGpsFixWaitExpired(false);
+      try {
+        if (!(await requestLocationPermission())) {
+          setLocationUnavailable(true);
+          setGpsFixWaitExpired(true);
+          return;
+        }
+        const next = await getCurrentPositionAsync(6_000);
+        locationBlockedOnEntryRef.current = false;
+        setLocationUnavailable(false);
+        applyLiveLocationFix(next);
+      } catch {
+        setGpsFixWaitExpired(true);
+        return;
+      }
+    }
+    lastRouteRequestAtRef.current = 0;
+    if (routeRetryTimerRef.current) {
+      clearTimeout(routeRetryTimerRef.current);
+      routeRetryTimerRef.current = null;
+    }
+    setRouteRetryNonce((value) => value + 1);
+  }, [applyLiveLocationFix]);
 
   const currentMarkerNeedsStandalonePin = useMemo(
     () => Boolean(currentLocation),
@@ -5080,9 +5472,28 @@ const MyTourStart = () => {
       // unavailable. The same helper is used before confirming the photo.
       const captureCoordinates = await getCoordinatesForVerification();
       if (!captureCoordinates) {
+        const lastKnownFix = [lastAcceptedLocationFixRef.current, lastMapLocationFixRef.current]
+          .sort((left, right) => (right?.timestamp ?? 0) - (left?.timestamp ?? 0))
+          .find((fix) => fix &&
+            Number.isFinite(fix.accuracy) &&
+            fix.accuracy <= MAX_ACCEPTED_GPS_ACCURACY_METERS &&
+            Date.now() - fix.timestamp <= 5 * 60_000);
+        const lastKnownDistance = lastKnownFix
+          ? distanceMetersBetween(lastKnownFix.coordinate, destinationCoordinate)
+          : null;
+        const distanceLabel = lastKnownDistance === null
+          ? null
+          : lastKnownDistance >= 1000
+            ? `${(lastKnownDistance / 1000).toFixed(1)} km`
+            : `${Math.round(lastKnownDistance)} m`;
+        const message = nativeLocationDisabledRef.current
+          ? 'Turn on your device location and allow Precise Location, then try again.'
+          : lastKnownDistance !== null && lastKnownDistance > VISIT_DISTANCE_THRESHOLD_METERS
+            ? `${destinationName} was about ${distanceLabel} from your last known location. We need an updated GPS reading to check the 100-meter limit. Try again when you are near the destination.`
+            : 'We could not get a current, accurate location reading. Keep device location and Precise Location on, then try again.';
         CustomAlert.alert(
           'Location Not Ready',
-          'Still waiting for an accurate GPS fix. Keep Precise Location on, stay near the destination, and try again.',
+          message,
           [{ text: 'OK', style: 'cancel' }],
         );
         return null;
@@ -5129,7 +5540,10 @@ const MyTourStart = () => {
     // On Android the foreground location service can keep a fresh fix even
     // while the camera modal has paused the JS watcher.
     const nativeStatus = await getNativeTourLocationStatus();
-    if (nativeStatus?.locationEnabled === false) return null;
+    if (nativeStatus?.locationEnabled === false) {
+      nativeLocationDisabledRef.current = true;
+      return null;
+    }
     if (nativeStatus?.locationEnabled === true) {
       nativeLocationDisabledRef.current = false;
     }
@@ -5618,6 +6032,23 @@ const MyTourStart = () => {
       </View>
     );
   }
+  if (loadError) {
+    return (
+      <View style={styles.loadingScreen}>
+        <Text style={styles.tourLoadError}>{loadError}</Text>
+        <ActionTouchable
+          accessibilityRole="button"
+          style={styles.tourLoadRetry}
+          onPress={() => setLoadAttempt((attempt) => attempt + 1)}
+        >
+          <Text style={styles.tourLoadRetryText}>Retry opening tour</Text>
+        </ActionTouchable>
+        <ActionTouchable accessibilityRole="button" onPress={() => navigation.goBack()}>
+          <Text style={styles.tourLoadBackText}>Back to My Tours</Text>
+        </ActionTouchable>
+      </View>
+    );
+  }
   return (
     <View style={styles.container}>
       <TopHeader title="My Tour" />
@@ -5689,6 +6120,10 @@ const MyTourStart = () => {
                 animationMode="easeTo"
                 animationDuration={900}
               />
+
+              {Platform.OS === 'ios' && (
+                <Mapbox.UserLocation visible={false} onUpdate={handleIOSMapLocation} />
+              )}
 
               {completedAccessConnectorDots.features.length > 0 && (
                 <Mapbox.ShapeSource id="completedAccessRouteDots" shape={completedAccessConnectorDots}>
@@ -5991,6 +6426,17 @@ const MyTourStart = () => {
             remainingLocations={orderedRemainingStops.length}
             isPausing={isPausingTour}
             onPause={handlePauseTour}
+            loadingMessage={!currentLocation ? 'Waiting for an accurate GPS fix…' : undefined}
+            errorMessage={!currentLocation
+              ? locationUnavailable
+                ? 'Location unavailable. Turn on Precise Location and retry.'
+                : gpsFixWaitExpired
+                  ? 'GPS fix is taking too long. Please retry.'
+                  : undefined
+              : routeCalculationError?.stopsKey === pendingRouteStopsKey
+                ? routeCalculationError.message
+                : undefined}
+            onRetry={retryRouteCalculation}
             bottomInset={safeAreaInsets.bottom}
           />
         ) : null}
@@ -6387,6 +6833,31 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: COLORS.BACKGROUND,
+  },
+  tourLoadError: {
+    color: COLORS.TEXT_PRIMARY,
+    fontFamily: FONT_FAMILY.InterTight_Medium,
+    fontSize: 16,
+    textAlign: 'center',
+    marginHorizontal: 28,
+    marginBottom: 20,
+  },
+  tourLoadRetry: {
+    backgroundColor: COLORS.BUTTON_COLOR,
+    borderRadius: 12,
+    paddingHorizontal: 20,
+    paddingVertical: 13,
+  },
+  tourLoadRetryText: {
+    color: COLORS.WHITE,
+    fontFamily: FONT_FAMILY.InterTight_Medium,
+    fontSize: 15,
+  },
+  tourLoadBackText: {
+    color: COLORS.BUTTON_COLOR,
+    fontFamily: FONT_FAMILY.InterTight_Medium,
+    fontSize: 14,
+    marginTop: 20,
   },
   container: {
     flex: 1,

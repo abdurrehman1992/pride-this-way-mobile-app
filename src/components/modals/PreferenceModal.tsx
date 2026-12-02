@@ -1,11 +1,12 @@
 import ActionTouchable from "../common/ActionTouchable";
-import React, { useRef, useEffect } from "react";
+import React, { useRef, useEffect, useCallback, useState } from "react";
 import {
     Modal,
     View,
     Text,
     StyleSheet,
     Animated,
+    Easing,
     PanResponder,
     ScrollView,
     Platform,
@@ -29,16 +30,40 @@ interface Props {
     selectedPrefs: string[];
     togglePreference: (item: string) => void;
     clearAll: () => void;
-    onClose: () => void;
+    onClose: (selected: string[]) => void;
+    onDismiss?: () => void;
     preferences?: string[];
     mode?: ModalMode;
-    onPrimary?: () => void;
-    onSecondary?: () => void;
+    onPrimary?: (selected: string[]) => void;
+    onSecondary?: (selected: string[]) => void;
     primaryLabel?: string;
     secondaryLabel?: string;
     showTwoButtons?: boolean;
     loading?: boolean;
+    deferSelection?: boolean;
 }
+
+const PreferenceItem = React.memo(({ item, selected, isLast, disabled, onToggle }: {
+    item: string;
+    selected: boolean;
+    isLast: boolean;
+    disabled: boolean;
+    onToggle: (item: string) => void;
+}) => (
+    <Pressable
+        disabled={disabled}
+        onPress={() => onToggle(item)}
+        style={[
+            styles.prefItem,
+            isLast && styles.noBorder,
+        ]}
+    >
+        <View style={styles.prefRow}>
+            {selected ? <AddPreferenceIcon /> : <PreferenceIcon />}
+            <Text style={styles.prefText}>{item}</Text>
+        </View>
+    </Pressable>
+));
 
 const PreferenceModal: React.FC<Props> = ({
     visible,
@@ -46,6 +71,7 @@ const PreferenceModal: React.FC<Props> = ({
     togglePreference,
     clearAll,
     onClose,
+    onDismiss,
     preferences = ["Food", "Adventure", "History", "Shopping"],
     mode = "myTour",
     onPrimary,
@@ -54,20 +80,45 @@ const PreferenceModal: React.FC<Props> = ({
     secondaryLabel,
     showTwoButtons = true,
     loading = false,
+    deferSelection = false,
 }) => {
 
     const panY = useRef(new Animated.Value(1000)).current;
+    const [draftPrefs, setDraftPrefs] = useState(selectedPrefs);
+    const wasVisibleRef = useRef(false);
+    const activePrefs = deferSelection ? draftPrefs : selectedPrefs;
+    const closeRef = useRef(() => onClose(activePrefs));
+    closeRef.current = () => onClose(activePrefs);
+
+    useEffect(() => {
+        if (visible && !wasVisibleRef.current) setDraftPrefs(selectedPrefs);
+        wasVisibleRef.current = visible;
+    }, [selectedPrefs, visible]);
+
+    const handleToggle = useCallback((item: string) => {
+        if (deferSelection) {
+            setDraftPrefs((current) =>
+                current.includes(item) ? current.filter((name) => name !== item) : [...current, item]
+            );
+        } else {
+            togglePreference(item);
+        }
+    }, [deferSelection, togglePreference]);
+
+    const handleClearAll = () => {
+        if (deferSelection) setDraftPrefs([]);
+        else clearAll();
+    };
 
     useEffect(() => {
         if (visible) {
-            Animated.spring(panY, {
-                toValue: 0,
-                useNativeDriver: true,
-                tension: 50,
-                friction: 10,
-            }).start();
-        } else {
             panY.setValue(1000);
+            Animated.timing(panY, {
+                toValue: 0,
+                duration: 280,
+                easing: Easing.out(Easing.cubic),
+                useNativeDriver: true,
+            }).start();
         }
     }, [panY, visible]);
 
@@ -79,7 +130,7 @@ const PreferenceModal: React.FC<Props> = ({
                 if (g.dy > 0) panY.setValue(g.dy);
             },
             onPanResponderRelease: (_, g) => {
-                if (g.dy > 150) onClose();
+                if (g.dy > 150) closeRef.current();
                 else {
                     Animated.spring(panY, {
                         toValue: 0,
@@ -95,14 +146,14 @@ const PreferenceModal: React.FC<Props> = ({
 
     const secondaryText =
         secondaryLabel || (mode === "forYou" ? "Cancel" : "Back");
-    const hasSelection = selectedPrefs.length > 0;
+    const hasSelection = activePrefs.length > 0;
 
     return (
-        <Modal visible={visible} transparent animationType="fade">
+        <Modal visible={visible} transparent animationType="fade" onDismiss={onDismiss}>
 
             <View style={styles.overlay}>
 
-                <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
+                <Pressable style={StyleSheet.absoluteFill} onPress={() => onClose(activePrefs)} />
                 <Animated.View
                     style={[
                         styles.bottomSheet,
@@ -121,7 +172,7 @@ const PreferenceModal: React.FC<Props> = ({
                             Select Preferences
                         </Text>
 
-                        <ActionTouchable onPress={clearAll} disabled={loading}>
+                        <ActionTouchable onPress={handleClearAll} disabled={loading}>
                             <Text style={styles.clearText}>
                                 Clear All
                             </Text>
@@ -130,32 +181,16 @@ const PreferenceModal: React.FC<Props> = ({
 
                     {/* LIST */}
                     <ScrollView style={styles.scrollArea}>
-                        {preferences.map((item, i) => {
-                            const isLast = i === preferences.length - 1;
-
-                            return (
-                                <ActionTouchable
-                                    key={i}
-                                    disabled={loading}
-                                    style={[
-                                        styles.prefItem,
-                                        isLast && styles.noBorder,
-                                    ]}
-                                    onPress={() => togglePreference(item)}
-                                >
-                                    <View style={styles.prefRow}>
-                                        {selectedPrefs.includes(item)
-                                            ? <AddPreferenceIcon />
-                                            : <PreferenceIcon />
-                                        }
-
-                                        <Text style={styles.prefText}>
-                                            {item}
-                                        </Text>
-                                    </View>
-                                </ActionTouchable>
-                            );
-                        })}
+                        {preferences.map((item, i) => (
+                            <PreferenceItem
+                                key={item}
+                                item={item}
+                                selected={activePrefs.includes(item)}
+                                isLast={i === preferences.length - 1}
+                                disabled={loading}
+                                onToggle={handleToggle}
+                            />
+                        ))}
                     </ScrollView>
 
                     {/* BUTTONS */}
@@ -164,7 +199,7 @@ const PreferenceModal: React.FC<Props> = ({
 
                             <ActionTouchable
                                 style={styles.secondaryBtnSmall}
-                                onPress={onSecondary}
+                                onPress={() => onSecondary?.(activePrefs)}
                             >
                                 <Text style={styles.secondaryText}>
                                     {secondaryText}
@@ -174,8 +209,9 @@ const PreferenceModal: React.FC<Props> = ({
                             <ActionTouchable
                                 style={[styles.primaryBtnSmall, !hasSelection && styles.primaryBtnSmallDisabled]}
                                 disabled={!hasSelection || loading}
+                                showLoader={false}
                                 onPress={() => {
-                                    if (!selectedPrefs.length) {
+                                    if (!activePrefs.length) {
                                         const alertMessage =
                                             mode === 'forYou'
                                                 ? 'Please select at least one preference to see recommendations.'
@@ -185,7 +221,7 @@ const PreferenceModal: React.FC<Props> = ({
                                         return;
                                     }
 
-                                    return onPrimary?.();
+                                    return onPrimary?.(activePrefs);
                                 }}
                             >
                                 {loading ? (

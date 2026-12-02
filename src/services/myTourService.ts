@@ -219,7 +219,7 @@ const withFirestoreTimeout = <T,>(operation: Promise<T>, label: string): Promise
   });
 
 
-const rescheduleOtherActiveTours = async ({
+export const rescheduleOtherActiveTours = async ({
   userId,
   excludeTourId,
   scheduledDate,
@@ -245,12 +245,12 @@ const rescheduleOtherActiveTours = async ({
 
   await Promise.all(
     docsToUpdate.map(async (doc) => {
-      await firestore().collection(TOURS_COLLECTION).doc(doc.id).set({
+      await firestore().collection(TOURS_COLLECTION).doc(doc.id).update({
         status: 'scheduled',
         scheduledDate: nextScheduledDate,
         completedAt: null,
         updatedAt: nextScheduledDate,
-      }, { merge: true });
+      });
     })
   );
 };
@@ -1242,17 +1242,6 @@ export const saveUserTour = async ({
   scheduledDate?: string | null;
 }) => {
   const now = new Date().toISOString();
-  if (status === 'active') {
-    // This housekeeping query must not delay the user's Save/Start action.
-    // The tour document itself is written first; the cleanup converges in the
-    // background and failures are retried on the next active save.
-    void rescheduleOtherActiveTours({
-      userId,
-      excludeTourId: tourId,
-      scheduledDate: now,
-    }).catch(() => undefined);
-  }
-
   const allPlaces = places.map((place) => {
     const progress = placeProgress[place.id];
     return {
@@ -1442,15 +1431,13 @@ export const saveUserTour = async ({
 
   let savedId: string;
   if (tourId) {
+    // An existing tour may have been deleted on another device while this
+    // save was in flight. update() fails for a missing document; set(merge)
+    // would silently recreate the deleted tour as a duplicate card.
     await withFirestoreTimeout(firestore()
       .collection(TOURS_COLLECTION)
       .doc(tourId)
-      .set(
-        {
-          ...payload,
-        },
-        { merge: true }
-      ), 'Saving tour');
+      .update(payload), 'Saving tour');
     savedId = tourId;
   } else {
     const docRef = await withFirestoreTimeout(firestore()
@@ -1460,6 +1447,17 @@ export const saveUserTour = async ({
         createdAt: now,
       }), 'Saving tour');
     savedId = docRef.id;
+  }
+
+  if (status === 'active') {
+    // Run only after the tour write succeeds. A failed save for a tour
+    // deleted on another device must not change any other active tour, and
+    // a newly created tour must be excluded by its actual document ID.
+    void rescheduleOtherActiveTours({
+      userId,
+      excludeTourId: savedId,
+      scheduledDate: now,
+    }).catch(() => undefined);
   }
 
   // MyTours reads tour documents by `user_id`, so the primary write above is
@@ -1683,10 +1681,8 @@ export const removeTourPlaceFromUserAndRecord = async ({
     await withFirestoreTimeout(firestore()
       .collection(TOURS_COLLECTION)
       .doc(tourId)
-      .set(
-        { favorited_place_ids: firestore.FieldValue.arrayRemove(placeId) },
-        { merge: true }
-      ), 'Removing location');
+      .update({ favorited_place_ids: firestore.FieldValue.arrayRemove(placeId) }),
+      'Removing location');
   }
 };
 
@@ -1701,10 +1697,7 @@ export const recordTourFavoritedPlace = async (
   await firestore()
     .collection(TOURS_COLLECTION)
     .doc(tourId)
-    .set(
-      { favorited_place_ids: firestore.FieldValue.arrayUnion(placeId) },
-      { merge: true }
-    );
+    .update({ favorited_place_ids: firestore.FieldValue.arrayUnion(placeId) });
 };
 
 export const clearUserFavoritesForDeletedTour = async ({
@@ -1852,6 +1845,31 @@ export const deleteUserTour = async (
     // Don't fail the overall deletion if cleanup errors occur; log if possible.
   }
 };
+
+export const subscribeToDrawerRewards = (
+  userId: string,
+  onChange: (totals: { rewardPoints: number; visitedPlacesCount: number }) => void,
+) =>
+  firestore()
+    .collection(TOURS_COLLECTION)
+    .where('user_id', '==', userId)
+    .onSnapshot(
+      { includeMetadataChanges: true },
+      (snapshot: FirebaseFirestoreTypes.QuerySnapshot<FirebaseFirestoreTypes.DocumentData>) => {
+        if (snapshot.empty && snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites) {
+          return;
+        }
+        let rewardPoints = 0;
+        let visitedPlacesCount = 0;
+        snapshot.docs.forEach((doc) => {
+          const { all_places: items } = parseSavedTour(doc.id, doc.data());
+          rewardPoints += sumVisitedPointsFromItems(items);
+          visitedPlacesCount += items.filter((item) => 'place_id' in item && item.place_id && item.visited).length;
+        });
+        onChange({ rewardPoints, visitedPlacesCount });
+      },
+      () => undefined,
+    );
 
 export const fetchRewardsSummary = async (
   userId?: string

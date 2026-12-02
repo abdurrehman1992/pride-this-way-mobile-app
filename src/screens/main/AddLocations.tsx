@@ -1,6 +1,6 @@
 import ActionTouchable from '../../components/common/ActionTouchable';
 import { canAddTourLocation } from '../../utils/tourLocationValidation';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -8,6 +8,7 @@ import {
   FlatList,
   KeyboardAvoidingView,
   Platform,
+  ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useNavigation, useRoute } from '@react-navigation/native';
@@ -34,6 +35,107 @@ type RouteParams = {
   isEdited?: boolean;
 };
 
+const SINGLE_CARD_FEEDBACK_MS = 250;
+const EMPTY_PLACE_IDS: string[] = [];
+
+type LocationSelectionCardProps = {
+  item: FirebasePlace;
+  isAlreadyAdded: boolean;
+  isPending: boolean;
+  isAdding: boolean;
+  isMultiSelect: boolean;
+  interactionDisabled: boolean;
+  onSelect: (item: FirebasePlace) => void | Promise<void>;
+};
+
+const LocationSelectionCard = React.memo(({
+  item,
+  isAlreadyAdded,
+  isPending,
+  isAdding,
+  isMultiSelect,
+  interactionDisabled,
+  onSelect,
+}: LocationSelectionCardProps) => {
+  const [touchPending, setTouchPending] = useState(false);
+  const selectedAtTouch = useRef(isPending);
+  const didPress = useRef(false);
+  const cancelTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (cancelTimer.current) clearTimeout(cancelTimer.current);
+  }, []);
+
+  useEffect(() => {
+    if (touchPending && (isPending !== selectedAtTouch.current || isAdding)) {
+      setTouchPending(false);
+    }
+  }, [isAdding, isPending, touchPending]);
+
+  const handlePressIn = () => {
+    if (isAlreadyAdded || interactionDisabled) return;
+    if (cancelTimer.current) clearTimeout(cancelTimer.current);
+    selectedAtTouch.current = isPending;
+    didPress.current = false;
+    setTouchPending(true);
+  };
+
+  const handlePressOut = () => {
+    if (didPress.current) return;
+    // A scroll or cancelled touch must not leave the spinner on the card.
+    cancelTimer.current = setTimeout(() => setTouchPending(false), 150);
+  };
+
+  const handlePress = () => {
+    didPress.current = true;
+    if (cancelTimer.current) clearTimeout(cancelTimer.current);
+    if (interactionDisabled) {
+      setTouchPending(false);
+      return;
+    }
+    if (isAlreadyAdded) {
+      showInfo('Location already added', `${item.name} is already in your tour.`);
+      return;
+    }
+    return onSelect(item);
+  };
+
+  const showingSpinner = isAdding || touchPending;
+  const showingBadge = isAlreadyAdded || isPending || showingSpinner;
+  const badgeText = isAlreadyAdded
+    ? 'Already added'
+    : isAdding
+      ? 'Adding...'
+      : touchPending
+        ? isMultiSelect ? (selectedAtTouch.current ? 'Removing...' : 'Selecting...') : 'Adding...'
+        : 'Selected';
+
+  return (
+    <View style={[styles.selectableCard, showingBadge && styles.selectedCard]}>
+      <PlacesArroundCard
+        id={item.id}
+        title={item.name}
+        description={item.description || item.address || 'Location'}
+        rating={String(item.rating || 0)}
+        image={item.imageUrl || 'https://picsum.photos/200'}
+        location={[item.city_name, item.country].filter(Boolean).join(', ')}
+        category="Place"
+        showPressLoader={false}
+        showFavorite={false}
+        onPressIn={handlePressIn}
+        onPressOut={handlePressOut}
+        onPress={handlePress}
+      />
+      {showingBadge ? (
+        <View style={styles.selectedBadge} pointerEvents="none">
+          {showingSpinner ? <ActivityIndicator color={COLORS.WHITE} size="small" /> : null}
+          <Text style={styles.selectedBadgeText}>{badgeText}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
+});
+
 const AddLocations = () => {
   const navigation = useNavigation<any>();
   const route = useRoute();
@@ -43,9 +145,9 @@ const AddLocations = () => {
     fromScreen = 'MyTour',
     routeName,
     tourName,
-    extraPlaceIds = [],
-    existingPlaceIds = [],
-    removedPlaceIds = [],
+    extraPlaceIds = EMPTY_PLACE_IDS,
+    existingPlaceIds = EMPTY_PLACE_IDS,
+    removedPlaceIds = EMPTY_PLACE_IDS,
     tourId,
   } = (route.params || {}) as RouteParams;
 
@@ -53,6 +155,10 @@ const AddLocations = () => {
   const [places, setPlaces] = useState<FirebasePlace[]>([]);
   const [loading, setLoading] = useState(true);
   const [pendingPlaceIds, setPendingPlaceIds] = useState<string[]>([]);
+  const [submittingSelection, setSubmittingSelection] = useState(false);
+  const [addingSinglePlaceId, setAddingSinglePlaceId] = useState<string | null>(null);
+  const selectionSubmissionInFlight = useRef(false);
+  const singleSelectionInFlight = useRef(false);
   const isMultiSelect = fromScreen === 'TourSuggestion';
   const existingPlaceIdSet = useMemo(
     () => new Set([...existingPlaceIds, ...extraPlaceIds]),
@@ -62,38 +168,109 @@ const AddLocations = () => {
     () => new Set(pendingPlaceIds),
     [pendingPlaceIds]
   );
+  const cardRenderState = useMemo(
+    () => ({ pendingPlaceIds, submittingSelection, addingSinglePlaceId }),
+    [pendingPlaceIds, submittingSelection, addingSinglePlaceId]
+  );
 
-  const togglePendingPlace = (placeId: string) => {
+  const togglePendingPlace = useCallback((placeId: string) => {
+    if (selectionSubmissionInFlight.current) return;
     setPendingPlaceIds((current) =>
       current.includes(placeId)
         ? current.filter((id) => id !== placeId)
         : [...current, placeId]
     );
-  };
+  }, []);
 
   const addSelectedLocations = async () => {
-    if (pendingPlaceIds.length === 0) return;
-    if (!(await canAddTourLocation())) return;
+    if (pendingPlaceIds.length === 0 || selectionSubmissionInFlight.current) return;
+    selectionSubmissionInFlight.current = true;
+    setSubmittingSelection(true);
+    let navigated = false;
+    try {
+      if (!(await canAddTourLocation())) return;
 
-    const selectedIds = [...pendingPlaceIds];
-    const addedCount = selectedIds.length;
-    navigation.goBack();
-
-    setTimeout(() => {
       navigation.navigate({
         name: 'TourSuggestion',
         params: {
-          addedPlaceIds: selectedIds,
+          addedPlaceIds: [...pendingPlaceIds],
           timestamp: Date.now(),
         },
         merge: true,
+        pop: true,
       });
-      showSuccess(
-        addedCount === 1 ? 'Location added' : 'Locations added',
-        `${addedCount} ${addedCount === 1 ? 'location has' : 'locations have'} been added to your tour.`
-      );
-    }, 100);
+      navigated = true;
+    } finally {
+      if (!navigated) {
+        selectionSubmissionInFlight.current = false;
+        setSubmittingSelection(false);
+      }
+    }
   };
+
+  const addSingleLocation = useCallback(async (item: FirebasePlace) => {
+    if (singleSelectionInFlight.current) return;
+    singleSelectionInFlight.current = true;
+    const startedAt = Date.now();
+    setAddingSinglePlaceId(item.id);
+    let navigated = false;
+    try {
+      if (!(await canAddTourLocation())) return;
+      // Give React Native one visible frame for the in-card loader when the
+      // connectivity check resolves before the next paint.
+      const remainingFeedback = SINGLE_CARD_FEEDBACK_MS - (Date.now() - startedAt);
+      if (remainingFeedback > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, remainingFeedback));
+      }
+
+      showSuccess('Location added', `${item.name} has been added to your tour.`);
+      if (fromScreen === 'MyTourStart') {
+        navigation.navigate({
+          name: 'MyTourStart',
+          params: {
+            routeId,
+            routeName,
+            tourName,
+            cityLabel,
+            addedPlaceId: item.id,
+            extraPlaceIds,
+            removedPlaceIds,
+            tourId,
+            isEdited: true,
+          },
+          merge: true,
+          pop: true,
+        });
+        navigated = true;
+        return;
+      }
+
+      navigation.navigate({
+        name: 'MyTour',
+        params: {
+          routeId,
+          addedPlaceId: item.id,
+          timestamp: Date.now(),
+        },
+        merge: true,
+        pop: true,
+      });
+      navigated = true;
+    } finally {
+      if (!navigated) {
+        singleSelectionInFlight.current = false;
+        setAddingSinglePlaceId(null);
+      }
+    }
+  }, [cityLabel, extraPlaceIds, fromScreen, navigation, removedPlaceIds, routeId, routeName, tourId, tourName]);
+
+  const handleSelectPlace = useCallback((item: FirebasePlace) => {
+    if (isMultiSelect) {
+      togglePendingPlace(item.id);
+      return;
+    }
+    return addSingleLocation(item);
+  }, [addSingleLocation, isMultiSelect, togglePendingPlace]);
 
   useEffect(() => {
     let cancelled = false;
@@ -170,6 +347,7 @@ const AddLocations = () => {
           ) : (
             <FlatList
               data={places}
+              extraData={cardRenderState}
               keyExtractor={(item) => item.id}
               showsVerticalScrollIndicator={false}
               keyboardShouldPersistTaps="handled"
@@ -181,70 +359,18 @@ const AddLocations = () => {
               renderItem={({ item }) => {
                 const isAlreadyAdded = existingPlaceIdSet.has(item.id);
                 const isPending = pendingPlaceIdSet.has(item.id);
+                const isAdding = addingSinglePlaceId === item.id || (submittingSelection && isPending);
 
                 return (
-                  <View style={isAlreadyAdded || isPending ? styles.selectedCard : undefined}>
-                    <PlacesArroundCard
-                      id={item.id}
-                      title={item.name}
-                      description={item.description || item.address || 'Location'}
-                      rating={String(item.rating || 0)}
-                      image={item.imageUrl || 'https://picsum.photos/200'}
-                      location={[item.city_name, item.country].filter(Boolean).join(', ')}
-                      category="Place"
-                      onPress={async () => {
-                        if (!(await canAddTourLocation())) return;
-                        if (isAlreadyAdded) {
-                          showInfo(
-                            'Location already added',
-                            `${item.name} is already in your tour.`
-                          );
-                          return;
-                        }
-
-                        if (isMultiSelect) {
-                          togglePendingPlace(item.id);
-                          return;
-                        }
-
-                        showSuccess(
-                          'Location added',
-                          `${item.name} has been added to your tour.`
-                        );
-                        navigation.goBack();
-
-                        setTimeout(() => {
-                          if (fromScreen === 'MyTourStart') {
-                            navigation.navigate('MyTourStart', {
-                              routeId,
-                              routeName,
-                              tourName,
-                              cityLabel,
-                              addedPlaceId: item.id,
-                              extraPlaceIds,
-                              removedPlaceIds,
-                              tourId,
-                              isEdited: true,
-                            });
-                            return;
-                          }
-
-                          navigation.navigate('MyTour', {
-                            routeId,
-                            addedPlaceId: item.id,
-                            timestamp: Date.now(),
-                          });
-                        }, 100);
-                      }}
-                    />
-                    {isAlreadyAdded || isPending ? (
-                      <View style={styles.selectedBadge} pointerEvents="none">
-                        <Text style={styles.selectedBadgeText}>
-                          {isAlreadyAdded ? 'Already added' : 'Selected'}
-                        </Text>
-                      </View>
-                    ) : null}
-                  </View>
+                  <LocationSelectionCard
+                    item={item}
+                    isAlreadyAdded={isAlreadyAdded}
+                    isPending={isPending}
+                    isAdding={isAdding}
+                    isMultiSelect={isMultiSelect}
+                    interactionDisabled={submittingSelection || Boolean(addingSinglePlaceId)}
+                    onSelect={handleSelectPlace}
+                  />
                 );
               }}
               ListEmptyComponent={
@@ -259,13 +385,15 @@ const AddLocations = () => {
             <View style={styles.selectionFooter}>
               <ActionTouchable
                 activeOpacity={0.85}
-                disabled={pendingPlaceIds.length === 0}
+                disabled={pendingPlaceIds.length === 0 || submittingSelection}
                 onPress={addSelectedLocations}
+                showLoader={false}
                 style={[
                   styles.addSelectedButton,
                   pendingPlaceIds.length === 0 && styles.addSelectedButtonDisabled,
                 ]}
               >
+                {submittingSelection ? <ActivityIndicator color={COLORS.WHITE} size="small" /> : null}
                 <Text style={styles.addSelectedButtonText}>
                   {pendingPlaceIds.length === 1
                     ? 'Add 1 Location'
@@ -344,16 +472,22 @@ const styles = StyleSheet.create({
     // final recommendation can scroll fully above the Add button.
     paddingBottom: 72,
   },
-  selectedCard: {
+  selectableCard: {
     borderWidth: 1.5,
-    borderColor: COLORS.BUTTON_COLOR,
+    borderColor: 'transparent',
     borderRadius: 14,
+  },
+  selectedCard: {
+    borderColor: COLORS.BUTTON_COLOR,
   },
   selectedBadge: {
     position: 'absolute',
     top: 10,
-    right: 46,
+    right: 10,
     backgroundColor: COLORS.BUTTON_COLOR,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: 12,
@@ -385,6 +519,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: COLORS.BUTTON_COLOR,
     borderRadius: 12,
+    flexDirection: 'row',
+    gap: 8,
     height: 48,
     justifyContent: 'center',
   },

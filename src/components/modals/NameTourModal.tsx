@@ -23,6 +23,7 @@ interface Props {
   onClose: () => void;
   onConfirm: (nextName: string) => void;
   onUpdateLater?: () => void;
+  onDismiss?: () => void;
 }
 
 const NameTourModal: React.FC<Props> = ({
@@ -32,6 +33,7 @@ const NameTourModal: React.FC<Props> = ({
   onClose,
   onConfirm,
   onUpdateLater,
+  onDismiss,
 }) => {
   const [draftName, setDraftName] = React.useState(tourName);
 
@@ -64,6 +66,7 @@ const NameTourModal: React.FC<Props> = ({
       animationType="fade"
       presentationStyle="overFullScreen"
       statusBarTranslucent
+      onDismiss={onDismiss}
     >
       <KeyboardAvoidingView
         style={styles.keyboardAvoidingView}

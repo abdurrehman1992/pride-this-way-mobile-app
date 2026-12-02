@@ -1044,6 +1044,14 @@ type ImageEncodingOptions = {
   quality?: number;
 };
 
+function compactCloudinaryReferenceUrl(uri: string): string {
+  const match = uri.match(/^(https:\/\/res\.cloudinary\.com\/[^/]+\/image\/upload\/)(.+)$/i);
+  if (!match || /(^|\/)s--[^/]+--\//.test(match[2])) return uri;
+  // Ask Cloudinary to resize before download. The native URL decoder can fail
+  // for some remote images, so the raw fallback must also stay small and JPEG.
+  return `${match[1]}c_limit,h_640,w_640,q_58,f_jpg/${match[2]}`;
+}
+
 async function encodeImageToBase64(
   image: any,
   { maxDimension, quality = 85 }: ImageEncodingOptions,
@@ -1093,11 +1101,12 @@ async function uriToBase64(
   }
 
   // Use the native image loader first so remote reference photos are resized
-  // before being added to Gemini's request. Some hosts/loaders cannot decode
-  // a URL natively, in which case the original fetch fallback stays intact.
+  // before being added to Gemini's request. A bounded JPEG download is the
+  // fallback when the native loader cannot decode a URL.
+  const downloadUri = maxDimension ? compactCloudinaryReferenceUrl(uri) : uri;
   if (maxDimension) {
     try {
-      const image = await loadImage({ url: uri });
+      const image = await loadImage({ url: downloadUri });
       return encodeImageToBase64(image, { maxDimension, quality });
     } catch {
       // Fall back to direct download below.
@@ -1105,8 +1114,8 @@ async function uriToBase64(
   }
 
   console.log('[aiService] Downloading remote image for verification:', {
-    scheme: uri.split(':')[0],
-    host: uri.startsWith('http') ? new URL(uri).host : undefined,
+    scheme: downloadUri.split(':')[0],
+    host: downloadUri.startsWith('http') ? new URL(downloadUri).host : undefined,
   });
   const remoteImageController = maxDimension ? new AbortController() : null;
   const remoteImageTimeout = remoteImageController
@@ -1114,15 +1123,25 @@ async function uriToBase64(
     : null;
   let response: Response;
   try {
-    response = await fetch(uri, remoteImageController ? { signal: remoteImageController.signal } : undefined);
+    response = await fetch(downloadUri, remoteImageController ? { signal: remoteImageController.signal } : undefined);
   } finally {
     if (remoteImageTimeout) clearTimeout(remoteImageTimeout);
   }
   if (!response.ok) {
     throw new Error(`Image download failed with HTTP ${response.status}`);
   }
+  // This fallback cannot resize or transcode the downloaded file. Do not put
+  // a multi-megabyte (or mislabeled non-JPEG) reference into the Gemini body.
+  const contentLength = Number(response.headers?.get?.('content-length'));
+  if (contentLength > 300_000) {
+    throw new Error('Reference image is too large for the raw fallback');
+  }
   const arrayBuffer = await response.arrayBuffer();
-  return bytesToBase64(new Uint8Array(arrayBuffer));
+  const bytes = new Uint8Array(arrayBuffer);
+  if (bytes.length > 300_000 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    throw new Error('Reference image fallback must be a small JPEG');
+  }
+  return bytesToBase64(bytes);
 }
 
 // Preparing images while the camera/confirmation UI is open hides the decode
@@ -1390,10 +1409,14 @@ async function waitForCapturedVerificationImage(
 // configuration). The details are logged, never shown to the user.
 const PHOTO_VERIFICATION_ERROR_MESSAGE =
   'Something went wrong while verifying your photo. Please try again.';
-const GEMINI_VERIFICATION_TIMEOUT_MS = 18_000;
+// Give a slow cellular image request room to finish, but do not keep the user
+// waiting 45 seconds when the service has stopped responding.
+const GEMINI_VERIFICATION_TIMEOUT_MS = 30_000;
 const GEMINI_VERIFICATION_MODEL = 'gemini-3.5-flash-lite';
 const PHOTO_VERIFICATION_BUSY_MESSAGE =
   'The verification service is busy right now. Please try again with the same photo.';
+const PHOTO_VERIFICATION_LIMIT_MESSAGE =
+  'The verification service has reached its usage limit. Please wait before retrying with the same photo.';
 // A verification photo does not need a 4K upload. Keeping the request under
 // a few hundred KB materially improves cellular latency without affecting the
 // visual evidence Gemini needs for a place check.
@@ -1481,7 +1504,9 @@ A large destination may extend far beyond its coordinate pin, so the user does n
 `
       : '';
 
-  const mimeType = /\.png$/i.test(localImageUri)
+  // Local and remotely loaded images are re-encoded as JPEG. Data URIs keep
+  // their original bytes, so only their declared MIME type can be PNG.
+  const mimeType = /^data:image\/png;base64,/i.test(localImageUri)
     ? 'image/png'
     : 'image/jpeg';
 
@@ -1525,7 +1550,7 @@ A large destination may extend far beyond its coordinate pin, so the user does n
 
     const configuredEndpoint = GEMINI_ENDPOINT?.trim();
     const endpoint = configuredEndpoint ||
-      `${GEMINI_BASE_V1BETA}/models/${GEMINI_VERIFICATION_MODEL}:generateContent`;
+      `${GEMINI_BASE_V1}/models/${GEMINI_VERIFICATION_MODEL}:generateContent`;
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -1632,6 +1657,7 @@ Return matched=true only when the captured image provides reasonable visual evid
       contents: [{ parts }],
       generationConfig: {
         responseMimeType: 'application/json',
+        maxOutputTokens: 512,
         // A place comparison needs a short visual judgment, not extended
         // reasoning. The built-in verification model supports this setting.
         ...(!configuredEndpoint && {
@@ -1643,21 +1669,31 @@ Return matched=true only when the captured image provides reasonable visual evid
     let requestTimeoutId: ReturnType<typeof setTimeout> | undefined;
     const requestTimeout = new Promise<never>((_, reject) => {
       requestTimeoutId = setTimeout(() => {
-        didRequestTimeout = true;
-        requestController.abort();
-        reject(new Error('Verification request timed out'));
-      }, GEMINI_VERIFICATION_TIMEOUT_MS);
+  didRequestTimeout = true;
+
+  console.error('[Gemini TIMEOUT]', {
+    timeoutMs: GEMINI_VERIFICATION_TIMEOUT_MS,
+    stage: verificationStage,
+  });
+
+  requestController.abort();
+  reject(new Error('Verification request timed out'));
+}, GEMINI_VERIFICATION_TIMEOUT_MS);
     });
     const requestStartedAt = Date.now();
     let response: Response;
+    let responseText: string;
     try {
-      const request = fetch(endpoint, {
-        method: 'POST',
-        headers,
-        signal: requestController.signal,
-        body: requestBody,
-      });
-      response = await Promise.race([request, requestTimeout]);
+      const request = async () => {
+        const result = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          signal: requestController.signal,
+          body: requestBody,
+        });
+        return { response: result, responseText: await result.text() };
+      };
+      ({ response, responseText } = await Promise.race([request(), requestTimeout]));
     } catch (error) {
       if (didRequestTimeout) throw error;
       console.warn('[aiService] Verification request failed:', error);
@@ -1676,25 +1712,33 @@ Return matched=true only when the captured image provides reasonable visual evid
     }
 
     if (!response.ok) {
-      const errText = await response.text();
-
-      console.error('[aiService] Gemini verification HTTP error:', {
-        status: response.status,
-        response: errText,
-      });
+      let apiStatus: string | undefined;
+      try {
+        const errorBody = JSON.parse(responseText);
+        apiStatus = errorBody?.error?.status;
+      } catch {
+        // HTTP status alone is enough to classify a non-JSON gateway error.
+      }
+      console.error('[Gemini ERROR]', {
+  status: response.status,
+  apiStatus,
+  rawResponse: responseText,
+});
 
       return {
         matched: false,
-        reason: [408, 429, 500, 502, 503, 504].includes(response.status)
-          ? PHOTO_VERIFICATION_BUSY_MESSAGE
-          : PHOTO_VERIFICATION_ERROR_MESSAGE,
+        reason: response.status === 429
+          ? PHOTO_VERIFICATION_LIMIT_MESSAGE
+          : [408, 500, 502, 503, 504].includes(response.status)
+            ? PHOTO_VERIFICATION_BUSY_MESSAGE
+            : PHOTO_VERIFICATION_ERROR_MESSAGE,
         confidence: 0,
         retryable: [408, 429, 500, 502, 503, 504].includes(response.status),
       };
     }
 
     verificationStage = 'reading Gemini response';
-    const body = await response.json();
+    const body = JSON.parse(responseText);
 
     const rawText = (body?.candidates?.[0]?.content?.parts ?? [])
       .map((part: any) => part?.text || '')

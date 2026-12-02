@@ -84,6 +84,22 @@ export const clearTourNotificationDestination = async (): Promise<void> => {
   }
 };
 
+export const checkTourNotificationProximity = async (fix: {
+  coordinate: [number, number];
+  accuracy: number;
+  timestamp: number;
+}): Promise<void> => {
+  if (Platform.OS !== 'android' || typeof nativeModule?.checkNotificationDestination !== 'function') {
+    return;
+  }
+  await nativeModule.checkNotificationDestination(
+    fix.coordinate[1],
+    fix.coordinate[0],
+    fix.accuracy,
+    fix.timestamp,
+  ).catch(() => undefined);
+};
+
 export const showDestinationReadyNotification = async (title: string): Promise<void> => {
   if (Platform.OS !== 'ios' || typeof localNotificationModule?.showNotification !== 'function') {
     return;

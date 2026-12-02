@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 
-import { fetchRewardsSummary } from '../services/myTourService';
+import { subscribeToDrawerRewards } from '../services/myTourService';
 
 export type DrawerRewards = {
   rewardPoints: number;
@@ -10,52 +10,30 @@ export type DrawerRewards = {
 export const useDrawerRewardsRefresh = (
   userId: string | null | undefined,
   initialPoints: number,
-  navigation: {
-    addListener: (
-      event: 'transitionEnd',
-      listener: (event: { data?: { closing?: boolean } }) => void
-    ) => () => void;
-  }
 ): DrawerRewards => {
-  const [rewardPoints, setRewardPoints] = useState(initialPoints);
-  const [visitedPlacesCount, setVisitedPlacesCount] = useState(0);
+  const [snapshot, setSnapshot] = useState<(DrawerRewards & { userId: string }) | null>(null);
 
   useEffect(() => {
-    setRewardPoints(initialPoints);
-  }, [initialPoints, userId]);
+    if (!userId) {
+      setSnapshot(null);
+      return;
+    }
 
-  useEffect(() => {
-    if (!userId) return;
-    let isMounted = true;
-    let requestId = 0;
-
-    const refresh = () => {
-      const currentRequest = ++requestId;
-      fetchRewardsSummary(userId)
-        .then((summary) => {
-          if (!isMounted || currentRequest !== requestId) return;
-          const visited = summary.tours.reduce(
-            (sum, tour) =>
-              sum + tour.places.filter((place) => place.visited).length,
-            0
-          );
-          setRewardPoints(summary.totalPoints);
-          setVisitedPlacesCount(visited);
-        })
-        .catch(() => {
-          // Preserve previous values on failure.
-        });
-    };
-
-    const unsubscribe = navigation.addListener('transitionEnd', (event) => {
-      if (!event.data?.closing) refresh();
+    return subscribeToDrawerRewards(userId, (totals) => {
+      setSnapshot((current) => {
+        if (
+          current?.userId === userId &&
+          current.rewardPoints === totals.rewardPoints &&
+          current.visitedPlacesCount === totals.visitedPlacesCount
+        ) {
+          return current;
+        }
+        return { userId, ...totals };
+      });
     });
+  }, [userId]);
 
-    return () => {
-      isMounted = false;
-      unsubscribe();
-    };
-  }, [navigation, userId]);
-
-  return { rewardPoints, visitedPlacesCount };
+  return snapshot && snapshot.userId === userId
+    ? snapshot
+    : { rewardPoints: initialPoints, visitedPlacesCount: 0 };
 };

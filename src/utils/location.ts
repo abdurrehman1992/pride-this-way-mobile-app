@@ -1,4 +1,4 @@
-import { PermissionsAndroid, Platform } from "react-native";
+import { Alert, PermissionsAndroid, Platform } from "react-native";
 import Geolocation from "@react-native-community/geolocation";
 import Config from "react-native-config";
 
@@ -6,12 +6,52 @@ export const requestLocationPermission = async (requestBackground = false): Prom
     try {
         if (Platform.OS === "ios") {
             const authorization = await new Promise<boolean>((resolve) => {
-                Geolocation.requestAuthorization(
-                    () => resolve(true),
-                    () => resolve(false),
+                let settled = false;
+                const finish = (allowed: boolean) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timeout);
+                    resolve(allowed);
+                };
+                // The module's requestAuthorization callback can remain
+                // queued when access was already granted. A bounded position
+                // probe also prompts on first use; only an explicit denial
+                // should stop the GPS watcher from acquiring a fresh fix.
+                const timeout = setTimeout(() => finish(true), 3_000);
+                Geolocation.getCurrentPosition(
+                    () => finish(true),
+                    (error) => finish(Number(error?.code) !== 1),
+                    {
+                        enableHighAccuracy: false,
+                        timeout: 2_000,
+                        maximumAge: 30_000,
+                    },
                 );
             });
             return authorization;
+        }
+
+        let shouldRequestBackground = requestBackground;
+        if (requestBackground && Number(Platform.Version) >= 29) {
+            const hasBackgroundPermission = await PermissionsAndroid.check(
+                PermissionsAndroid.PERMISSIONS.ACCESS_BACKGROUND_LOCATION
+            );
+            if (!hasBackgroundPermission) {
+                const accepted = await new Promise<boolean>((resolve) => {
+                    Alert.alert(
+                        "Location access during your tour",
+                        "Pride This Way collects your location during an active tour, even when the app is in the background or not in use, to keep your tour route updated and alert you when you are near the next stop. Tour location is sent to our servers. Tracking stops when you pause or end the tour, or close the app from recent apps.",
+                        [
+                            { text: "Not now", style: "cancel", onPress: () => resolve(false) },
+                            { text: "Continue", onPress: () => resolve(true) },
+                        ],
+                        { cancelable: false }
+                    );
+                });
+                // Background access improves tracking while the app is closed,
+                // but declining it must not block foreground tour navigation.
+                if (!accepted) shouldRequestBackground = false;
+            }
         }
 
         const hasPermission = await PermissionsAndroid.check(
@@ -35,7 +75,7 @@ export const requestLocationPermission = async (requestBackground = false): Prom
         // Android 10+ may offer a separate "Allow all the time" setting.
         // Request it when a tour is actually running, but do not make
         // background permission failure block normal foreground navigation.
-        if (requestBackground && Number(Platform.Version) >= 29) {
+        if (shouldRequestBackground && Number(Platform.Version) >= 29) {
             try {
                 await PermissionsAndroid.request(
                     PermissionsAndroid.PERMISSIONS.ACCESS_BACKGROUND_LOCATION,

@@ -29,6 +29,9 @@ type Props = {
   remainingLocations: number;
   isPausing: boolean;
   onPause: () => void;
+  loadingMessage?: string;
+  errorMessage?: string;
+  onRetry?: () => void;
   bottomInset?: number;
 };
 
@@ -40,6 +43,9 @@ const NavigationSummaryCard: React.FC<Props> = ({
   remainingLocations,
   isPausing,
   onPause,
+  loadingMessage,
+  errorMessage,
+  onRetry,
   bottomInset = 0,
 }) => (
   <View
@@ -68,10 +74,24 @@ const NavigationSummaryCard: React.FC<Props> = ({
           </View>
           <Text style={styles.arrival}>Estimated Completion · {formatArrivalTime(arrivalTime)}</Text>
         </>
+      ) : errorMessage ? (
+        <View style={styles.loadingRow}>
+          <Text style={styles.loadingText}>{errorMessage}</Text>
+          {onRetry ? (
+            <ActionTouchable
+              accessibilityRole="button"
+              accessibilityLabel="Retry route calculation"
+              onPress={onRetry}
+              style={styles.retryButton}
+            >
+              <Text style={styles.retryText}>Retry</Text>
+            </ActionTouchable>
+          ) : null}
+        </View>
       ) : (
         <View style={styles.loadingRow}>
           <ActivityIndicator size="small" color={COLORS.BUTTON_COLOR} />
-          <Text style={styles.loadingText}>Calculating route and arrival time…</Text>
+          <Text style={styles.loadingText}>{loadingMessage || 'Calculating route and arrival time…'}</Text>
         </View>
       )}
       <View style={styles.locationsRow}>
@@ -134,6 +154,15 @@ const styles = StyleSheet.create({
     alignSelf: 'stretch',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  retryButton: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  retryText: {
+    color: COLORS.BUTTON_COLOR,
+    fontSize: 12,
+    fontFamily: FONT_FAMILY.InterTight_Bold,
   },
   handle: {
     position: 'absolute',
@@ -224,12 +253,15 @@ const styles = StyleSheet.create({
   loadingRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: 9,
   },
   loadingText: {
     color: COLORS.TEXT_SECONDARY,
     fontSize: 14,
     fontFamily: FONT_FAMILY.InterTight_Medium,
+    flexShrink: 1,
+    textAlign: 'center',
   },
   pauseButton: {
     alignSelf: 'stretch',

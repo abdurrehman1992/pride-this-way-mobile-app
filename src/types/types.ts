@@ -1,3 +1,5 @@
+import type { RecommendedRoute, SavedTour } from '../services/myTourService';
+
 export type AuthStackParamList = {
   Login: undefined;
   Signup: undefined;
@@ -47,6 +49,14 @@ export type MyTourStackParamList = {
     extraPlaceIds?: string[];
     removedPlaceIds?: string[];
     tourId?: string;
+    initialSavedTour?: SavedTour;
+    initialLocation?: {
+      latitude: number;
+      longitude: number;
+      accuracy: number;
+      timestamp: number;
+    };
+    initialRouteDetails?: RecommendedRoute;
     isEdited?: boolean;
     autoStart?: boolean;
     tourActive?: boolean;

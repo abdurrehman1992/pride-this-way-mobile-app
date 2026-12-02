@@ -260,7 +260,6 @@ const ScanVerifyModal: React.FC<Props> = ({
       let photo: any = null;
       if (typeof ref.takePhoto === "function") {
         photo = await ref.takePhoto({
-          qualityPrioritization: "speed",
           flash: "off",
         });
       } else if (typeof ref.takeSnapshot === "function") {
@@ -439,11 +438,11 @@ const ScanVerifyModal: React.FC<Props> = ({
                       // so night capture intentionally uses the flash only.
                       // Do not send a torch command until the preview itself
                       // is active; CameraX cancels commands before that point.
-                      torchMode={cameraPreviewReady ? (torchEnabled ? "on" : "off") : undefined}
+                      torch={cameraPreviewReady ? (torchEnabled ? "on" : "off") : undefined}
                       onPreviewStarted={() => setCameraPreviewReady(true)}
                       onPreviewStopped={() => setCameraPreviewReady(false)}
-                      // @ts-ignore: enable photo capture on Vision Camera
                       photo={true}
+                      photoQualityBalance="speed"
                     />
                   ) : (
                     <View style={styles.cameraFallback}>

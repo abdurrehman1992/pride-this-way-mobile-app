@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.location.Location
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -112,17 +113,37 @@ class TourLocationModule(
         TourLocationService.PREFS_NAME,
         Context.MODE_PRIVATE,
       )
-      val previousId = preferences.getString("notificationDestinationId", null)
-      preferences.edit()
-        .putString("notificationDestinationId", destinationId.orEmpty())
-        .putString("notificationDestinationLatitude", latitude.toString())
-        .putString("notificationDestinationLongitude", longitude.toString())
-        .putString("notificationDestinationTitle", title.orEmpty())
-        .putBoolean(
-          "notificationDestinationEntered",
-          previousId == destinationId && preferences.getBoolean("notificationDestinationEntered", false),
-        )
-        .apply()
+      synchronized(TourLocationService.Companion) {
+        val previousId = preferences.getString("notificationDestinationId", null)
+        if (previousId != destinationId) {
+          TourLocationService.clearArrivalNotification(reactContext)
+        }
+        preferences.edit()
+          .putString("notificationDestinationId", destinationId.orEmpty())
+          .putString("notificationDestinationLatitude", latitude.toString())
+          .putString("notificationDestinationLongitude", longitude.toString())
+          .putString("notificationDestinationTitle", title.orEmpty())
+          .putBoolean(
+            "notificationDestinationEntered",
+            previousId == destinationId && preferences.getBoolean("notificationDestinationEntered", false),
+          )
+          .apply()
+
+        // The first service fix may have arrived before the next stop was set.
+        // Check that recent fix now, so a stationary user gets the arrival alert.
+        val timestamp = preferences.getLong("fixTimestamp", 0L)
+        if (timestamp > 0L && preferences.contains("latitude_e6") &&
+          preferences.contains("longitude_e6")
+        ) {
+          val location = Location("tour-cached").apply {
+            this.latitude = preferences.getLong("latitude_e6", 0L) / 1_000_000.0
+            this.longitude = preferences.getLong("longitude_e6", 0L) / 1_000_000.0
+            this.accuracy = preferences.getFloat("accuracy", 0f)
+            this.time = timestamp
+          }
+          TourLocationService.checkDestinationProximity(reactContext, location)
+        }
+      }
       promise.resolve(true)
     } catch (error: Exception) {
       promise.reject("TOUR_DESTINATION_NOTIFICATION_FAILED", error)
@@ -130,17 +151,41 @@ class TourLocationModule(
   }
 
   @ReactMethod
+  fun checkNotificationDestination(
+    latitude: Double,
+    longitude: Double,
+    accuracy: Double,
+    timestamp: Double,
+    promise: Promise,
+  ) {
+    try {
+      val location = Location("tour-screen").apply {
+        this.latitude = latitude
+        this.longitude = longitude
+        this.accuracy = accuracy.toFloat()
+        this.time = timestamp.toLong()
+      }
+      promise.resolve(TourLocationService.checkDestinationProximity(reactContext, location))
+    } catch (error: Exception) {
+      promise.reject("TOUR_DESTINATION_CHECK_FAILED", error)
+    }
+  }
+
+  @ReactMethod
   fun clearNotificationDestination(promise: Promise) {
     try {
-      reactContext
-        .getSharedPreferences(TourLocationService.PREFS_NAME, Context.MODE_PRIVATE)
-        .edit()
-        .remove("notificationDestinationId")
-        .remove("notificationDestinationLatitude")
-        .remove("notificationDestinationLongitude")
-        .remove("notificationDestinationTitle")
-        .remove("notificationDestinationEntered")
-        .apply()
+      synchronized(TourLocationService.Companion) {
+        TourLocationService.clearArrivalNotification(reactContext)
+        reactContext
+          .getSharedPreferences(TourLocationService.PREFS_NAME, Context.MODE_PRIVATE)
+          .edit()
+          .remove("notificationDestinationId")
+          .remove("notificationDestinationLatitude")
+          .remove("notificationDestinationLongitude")
+          .remove("notificationDestinationTitle")
+          .remove("notificationDestinationEntered")
+          .apply()
+      }
       promise.resolve(true)
     } catch (error: Exception) {
       promise.reject("TOUR_DESTINATION_NOTIFICATION_CLEAR_FAILED", error)

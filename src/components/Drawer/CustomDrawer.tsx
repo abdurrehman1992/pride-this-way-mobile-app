@@ -47,7 +47,6 @@ const CustomDrawer = ({ navigation }: any) => {
   const { rewardPoints, visitedPlacesCount } = useDrawerRewardsRefresh(
     user?.id,
     user?.points ?? 0,
-    navigation
   );
   const logoutInFlightRef = useRef(false);
   const getDeepestActiveRoute = useCallback((state: any): any => {

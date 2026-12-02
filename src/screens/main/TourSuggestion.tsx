@@ -76,6 +76,11 @@ const TourSuggestion: React.FC = () => {
     const initialPlaces: FirebasePlace[] = primary?.places || [];
 
     const [places, setPlaces] = useState<FirebasePlace[]>(initialPlaces);
+    const placesRef = useRef(places);
+    const pendingPlacesRef = useRef<Promise<FirebasePlace[]> | null>(null);
+    const [addingPlaces, setAddingPlaces] = useState(false);
+    const [addPlacesError, setAddPlacesError] = useState(false);
+    const [openingAddLocations, setOpeningAddLocations] = useState(false);
     const [isTourExpanded, setIsTourExpanded] = useState(true);
     const [expandedLocations, setExpandedLocations] = useState<Record<string, boolean>>({});
     const totalPoints = useMemo(() => places.length * POINTS_PER_LOCATION, [places.length]);
@@ -268,38 +273,78 @@ const TourSuggestion: React.FC = () => {
         if (!removedPlace) return;
 
         const nextPlaces = places.filter((place) => place.id !== placeId);
+        placesRef.current = nextPlaces;
         setPlaces(nextPlaces);
         if (!hasTourLocation(nextPlaces.length)) return;
         showSuccess('Location removed', `${removedPlace.name} was removed from your tour.`);
     };
 
-    useEffect(() => {
-        const addedPlaceIds = params?.addedPlaceIds?.length
-            ? params.addedPlaceIds
-            : params?.addedPlaceId
-                ? [params.addedPlaceId]
-                : [];
-        if (addedPlaceIds.length === 0) return;
+    const addedPlaceIds = params?.addedPlaceIds?.length
+        ? params.addedPlaceIds
+        : params?.addedPlaceId
+            ? [params.addedPlaceId]
+            : [];
+    const addedPlaceIdsKey = addedPlaceIds.join('\u0000');
 
-        fetchPlacesByIds(addedPlaceIds).then((fetchedPlaces) => {
-            const fetchedById = new Map(fetchedPlaces.map((place) => [place.id, place]));
-            const orderedAddedPlaces = addedPlaceIds
-                .map((placeId) => fetchedById.get(placeId))
-                .filter((place): place is FirebasePlace => Boolean(place));
-            if (orderedAddedPlaces.length === 0) return;
+    const resolveAddedPlaces = useCallback((ids: string[]): Promise<FirebasePlace[]> => {
+        if (pendingPlacesRef.current) return pendingPlacesRef.current;
 
-            setPlaces((prev) => {
-                const currentIds = new Set(prev.map((place) => place.id));
-                const newPlaces = orderedAddedPlaces.filter((place) => !currentIds.has(place.id));
-                return newPlaces.length > 0 ? [...prev, ...newPlaces] : prev;
+        const missingIds = [...new Set(ids)].filter(
+            (id) => !placesRef.current.some((place) => place.id === id)
+        );
+        if (missingIds.length === 0) {
+            navigation.setParams({ addedPlaceId: undefined, addedPlaceIds: undefined, timestamp: undefined });
+            setAddPlacesError(false);
+            return Promise.resolve(placesRef.current);
+        }
+
+        setAddingPlaces(true);
+        setAddPlacesError(false);
+        const request = fetchPlacesByIds(missingIds)
+            .then((fetchedPlaces) => {
+                const fetchedById = new Map(fetchedPlaces.map((place) => [place.id, place]));
+                const missingPlaceId = missingIds.find((id) => !fetchedById.has(id));
+                if (missingPlaceId) {
+                    throw new Error('One or more selected locations could not be loaded. Please try again.');
+                }
+
+                const currentIds = new Set(placesRef.current.map((place) => place.id));
+                const newPlaces = missingIds
+                    .map((id) => fetchedById.get(id))
+                    .filter((place): place is FirebasePlace => place !== undefined && !currentIds.has(place.id));
+                const nextPlaces = [...placesRef.current, ...newPlaces];
+                placesRef.current = nextPlaces;
+                setPlaces(nextPlaces);
+                navigation.setParams({ addedPlaceId: undefined, addedPlaceIds: undefined, timestamp: undefined });
+                if (newPlaces.length > 0) {
+                    showSuccess(
+                        newPlaces.length === 1 ? 'Location added' : 'Locations added',
+                        `${newPlaces.length} ${newPlaces.length === 1 ? 'location has' : 'locations have'} been added to your tour.`
+                    );
+                }
+                return nextPlaces;
+            })
+            .catch((error) => {
+                setAddPlacesError(true);
+                showError(
+                    'Locations not added',
+                    error instanceof Error ? error.message : 'Please try adding the locations again.'
+                );
+                throw error;
+            })
+            .finally(() => {
+                pendingPlacesRef.current = null;
+                setAddingPlaces(false);
             });
-        });
-        navigation.setParams({
-            addedPlaceId: undefined,
-            addedPlaceIds: undefined,
-            timestamp: undefined,
-        });
-    }, [navigation, params?.addedPlaceId, params?.addedPlaceIds, params?.timestamp]);
+        pendingPlacesRef.current = request;
+        return request;
+    }, [navigation]);
+
+    useEffect(() => {
+        if (!addedPlaceIdsKey) return;
+
+        resolveAddedPlaces(addedPlaceIdsKey.split('\u0000')).catch(() => {});
+    }, [addedPlaceIdsKey, resolveAddedPlaces]);
 
     const toggleLocationDetails = (placeId: string) => {
         setExpandedLocations((prev) => ({
@@ -376,22 +421,40 @@ const TourSuggestion: React.FC = () => {
 
     const handleSave = async () => {
         if (saveInFlightRef.current) return;
-        if (!hasTourLocation(places.length)) return;
-        // Check before enabling the Save loader. Firestore can otherwise wait
-        // for its offline queue and leave the user looking at a spinner.
-        if (!(await canSaveTour())) return;
-        if (!userId || recommendations.length === 0 || !primary) {
-            navigation.goBack();
-            return;
-        }
-
+        // Lock synchronously before the async connectivity check. Two quick
+        // taps used to pass that check together and create separate tour docs.
         saveInFlightRef.current = true;
-        setSaving(true);
+        let savedTour = false;
         const now = new Date().toISOString();
         try {
+            // A location selection may still be loading when Save is tapped.
+            // Save from the resolved snapshot, never from the previous render.
+            let placesToSave: FirebasePlace[];
+            try {
+                placesToSave = addedPlaceIdsKey
+                    ? await resolveAddedPlaces(addedPlaceIdsKey.split('\u0000'))
+                    : pendingPlacesRef.current
+                        ? await pendingPlacesRef.current
+                        : placesRef.current;
+            } catch {
+                // The location loader already explained the failure. Keep the
+                // selected IDs so Save or Retry can load them on the next tap.
+                return;
+            }
+            if (!hasTourLocation(placesToSave.length)) return;
+
+            // Check before enabling the Save loader. Firestore can otherwise
+            // wait for its offline queue and leave a spinner on screen.
+            if (!(await canSaveTour())) return;
+            if (!userId || recommendations.length === 0 || !primary) {
+                navigation.goBack();
+                return;
+            }
+
+            setSaving(true);
             const selectedEventsToSave = [...selectedEvents];
             const allPlacesAndEvents = [
-                ...places.map((p, idx) => ({
+                ...placesToSave.map((p, idx) => ({
                     place_id: p.id,
                     visited: false,
                     visitedAt: null,
@@ -407,7 +470,7 @@ const TourSuggestion: React.FC = () => {
                     pointsEarned: 0,
                     proofImageUri: null,
                     addedByUser: false,
-                    order: places.length + idx + 1,
+                    order: placesToSave.length + idx + 1,
                 })),
             ];
 
@@ -419,21 +482,22 @@ const TourSuggestion: React.FC = () => {
                 userEmail: authUser?.email || '',
                 route: primary.route,
                 title: tourNameState,
-                places,
+                places: placesToSave,
                 events: selectedEventsToSave,
                 placeProgress: {},
                 currentStopIndex: 0,
-                isEdited: places.length !== initialPlaces.length || selectedEventsToSave.length > 0,
+                isEdited: placesToSave.length !== initialPlaces.length || selectedEventsToSave.length > 0,
                 status: 'saved',
                 scheduledDate: null,
                 navigableRoute: buildSuggestedNavigableRoute(
-                    places,
+                    placesToSave,
                     selectedEventsToSave
                 ),
                 allPlacesAndEvents,
             });
 
             showSuccess('Tour Saved', 'Your tour has been saved successfully.');
+            savedTour = true;
             setSaved(true);
             bypassGuardRef.current = true;
 
@@ -449,18 +513,20 @@ const TourSuggestion: React.FC = () => {
                         scheduledDate: null,
                         createdAt: now,
                         tourName: tourNameState,
-                        recommendations: [{ ...primary, places, events: selectedEventsToSave }],
+                        recommendations: [{ ...primary, places: placesToSave, events: selectedEventsToSave }],
                     },
                 });
             });
         } catch (error) {
-            saveInFlightRef.current = false;
             const message = error instanceof Error ? error.message : 'Unable to save this tour right now.';
             showError('Save Failed', message);
         } finally {
-            // On success this screen is immediately replaced. A failed setup
-            // unlocks Save so the user can retry.
-            if (!saveInFlightRef.current) setSaving(false);
+            // Keep the lock through the success navigation. An unsuccessful
+            // check or save unlocks the button for a deliberate retry.
+            if (!savedTour) {
+                saveInFlightRef.current = false;
+                setSaving(false);
+            }
         }
     };
 
@@ -525,20 +591,43 @@ const TourSuggestion: React.FC = () => {
                             <Text style={styles.locationTitle}>Locations</Text>
                             <ActionTouchable
                                 style={styles.addLocBtn}
+                                disabled={addingPlaces}
+                                showLoader={false}
                                 onPress={async () => {
-                                    if (!(await canAddTourLocation())) return;
-                                    navigation.navigate('AddLocations', {
-                                        routeId: primary?.route?.id,
-                                        cityLabel,
-                                        fromScreen: 'TourSuggestion',
-                                        existingPlaceIds: places.map((place) => place.id),
-                                    });
+                                    setOpeningAddLocations(true);
+                                    try {
+                                        if (!(await canAddTourLocation())) return;
+                                        if (addedPlaceIdsKey) {
+                                            // The location loader already shows the error.
+                                            await resolveAddedPlaces(addedPlaceIdsKey.split('\u0000')).catch(() => {});
+                                            return;
+                                        }
+                                        navigation.navigate('AddLocations', {
+                                            routeId: primary?.route?.id,
+                                            cityLabel,
+                                            fromScreen: 'TourSuggestion',
+                                            existingPlaceIds: places.map((place) => place.id),
+                                        });
+                                    } finally {
+                                        setOpeningAddLocations(false);
+                                    }
                                 }}
                             >
                                 <IconPlus width={11} height={11} />
-                                <Text style={styles.addLocation}>Add Locations</Text>
+                                <Text style={styles.addLocation}>
+                                    {addPlacesError ? 'Retry Locations' : 'Add Locations'}
+                                </Text>
+                                {openingAddLocations ? <ActivityIndicator color={COLORS.BUTTON_COLOR} size="small" /> : null}
                             </ActionTouchable>
                         </View>
+                        {addingPlaces || addPlacesError ? (
+                            <View style={styles.addingLocationsRow}>
+                                {addingPlaces ? <ActivityIndicator color={COLORS.BUTTON_COLOR} size="small" /> : null}
+                                <Text style={styles.addingLocationsText}>
+                                    {addingPlaces ? 'Adding selected locations...' : 'Locations could not be loaded. Tap Retry Locations.'}
+                                </Text>
+                            </View>
+                        ) : null}
                         {places.map((place) => {
                             const isExpanded = Boolean(expandedLocations[place.id]);
                             const hasDetails = Boolean(place.address || place.description);
@@ -844,11 +933,24 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         alignItems: 'center',
         gap: 5,
+        backgroundColor: 'transparent',
     },
     addLocation: {
         fontSize: FONT_SIZE.SMALL_TEXT,
         fontFamily: FONT_FAMILY.InterTight_Medium,
         color: COLORS.BUTTON_COLOR,
+    },
+    addingLocationsRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        paddingVertical: 6,
+    },
+    addingLocationsText: {
+        flex: 1,
+        fontSize: FONT_SIZE.PILL_TEXT,
+        fontFamily: FONT_FAMILY.InterTight_Regular,
+        color: COLORS.TEXT_SECONDARY,
     },
     deleteBtn: {
         marginLeft: 12,

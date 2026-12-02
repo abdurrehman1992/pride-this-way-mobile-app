@@ -8,6 +8,8 @@ import {
     ScrollView,
     FlatList,
     RefreshControl,
+    Platform,
+    ActivityIndicator,
 } from 'react-native';
 import { useNavigation, useRoute, useFocusEffect } from '@react-navigation/native';
 import { useBottomTabBarHeight } from '@react-navigation/bottom-tabs';
@@ -45,6 +47,7 @@ import {
     fetchRoutesByIds,
     fetchTourTags,
     saveUserTour,
+    rescheduleOtherActiveTours,
     searchLocationSuggestions,
     FirebaseEvent,
     FirebasePlace,
@@ -74,6 +77,7 @@ type RouteCardState = RecommendedRoute & {
         status?: string;
         scheduledDate?: string | null;
     isSavedTour?: boolean;
+    savedTour?: SavedTour;
     updatedAt?: string;
     createdAt?: string;
 };
@@ -89,6 +93,22 @@ type TourStatusUpdate = {
 
 const TOUR_FILTERS: TourFilter[] = ['All', 'Current', 'Saved', 'Completed', 'Favorites'];
 const VALID_TOUR_STATUSES = new Set(['active', 'completed', 'paused', 'scheduled', 'saved']);
+const TOUR_START_FIX_MAX_AGE_MS = 15_000;
+const TOUR_START_FIX_MAX_ACCURACY_METERS = 100;
+const withTourActionTimeout = <T,>(operation: Promise<T>, timeoutMs: number): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Tour action timed out')), timeoutMs);
+        operation.then(
+            (value) => {
+                clearTimeout(timer);
+                resolve(value);
+            },
+            (error) => {
+                clearTimeout(timer);
+                reject(error);
+            },
+        );
+    });
 
 const buildPlaceProgressFromSavedTour = (savedTour: SavedTour) =>
     savedTour.all_places.reduce<
@@ -214,21 +234,39 @@ const MyTour = () => {
     const [locationSuggestions, setLocationSuggestions] = useState<string[]>([]);
     const [loadingSuggestions, setLoadingSuggestions] = useState(false);
     const [loadingRoutes, setLoadingRoutes] = useState(false);
+    const [transitioningToSuggestion, setTransitioningToSuggestion] = useState(false);
     const routeRequestId = useRef(0);
     const routeRequestInFlight = useRef(false);
+    const tourNavigationInFlightRef = useRef(false);
     const [pendingRecommendations, setPendingRecommendations] = useState<RecommendedRoute[]>([]);
     const pendingRecommendationsRef = useRef<RecommendedRoute[]>([]);
     const tourSuggestionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const pendingSuggestionNavigationRef = useRef<MyTourStackParamList['TourSuggestion'] | null>(null);
+    const modalHandoffRef = useRef<{ from: 'location' | 'preference'; to: 'location' | 'preference' | 'name' } | null>(null);
+    const modalHandoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const tagNames = useMemo(() => tags.map((tag) => tag.name), [tags]);
-    const selectedTagIds = useMemo(
-        () => tags.filter((tag) => selectedPrefs.includes(tag.name)).map((tag) => tag.id),
-        [selectedPrefs, tags]
-    );
-
     const openModal = (key: keyof typeof modals) =>
         setModals((prev) => ({ ...prev, [key]: true }));
     const closeModal = (key: keyof typeof modals) =>
         setModals((prev) => ({ ...prev, [key]: false }));
+
+    const finishModalHandoff = (from: 'location' | 'preference') => {
+        const handoff = modalHandoffRef.current;
+        if (!handoff || handoff.from !== from) return;
+        modalHandoffRef.current = null;
+        if (modalHandoffTimerRef.current) clearTimeout(modalHandoffTimerRef.current);
+        modalHandoffTimerRef.current = null;
+        setModals({ location: handoff.to === 'location', preference: handoff.to === 'preference', name: handoff.to === 'name' });
+    };
+
+    const handoffModal = (from: 'location' | 'preference', to: 'location' | 'preference' | 'name') => {
+        modalHandoffRef.current = { from, to };
+        setModals({ location: false, preference: false, name: false });
+        if (Platform.OS === 'android') {
+            if (modalHandoffTimerRef.current) clearTimeout(modalHandoffTimerRef.current);
+            modalHandoffTimerRef.current = setTimeout(() => finishModalHandoff(from), 320);
+        }
+    };
 
     const togglePreference = useCallback((item: string) => {
         setSelectedPrefs((prev) =>
@@ -242,8 +280,16 @@ const MyTour = () => {
             if (tourSuggestionTimerRef.current) {
                 clearTimeout(tourSuggestionTimerRef.current);
             }
+            if (modalHandoffTimerRef.current) {
+                clearTimeout(modalHandoffTimerRef.current);
+            }
         };
     }, []);
+
+    useFocusEffect(useCallback(() => {
+        tourNavigationInFlightRef.current = false;
+        setTransitioningToSuggestion(false);
+    }, []));
 
     const cancelRouteRequest = () => {
         routeRequestId.current += 1;
@@ -284,15 +330,16 @@ const MyTour = () => {
         };
     }, [locationQuery, modals.location]);
 
-    const handleOpenNameModal = async () => {
+    const handleOpenNameModal = async (chosenPrefs: string[] = selectedPrefs) => {
         if (routeRequestInFlight.current) return;
+        setSelectedPrefs(chosenPrefs);
         const requestId = ++routeRequestId.current;
         routeRequestInFlight.current = true;
         setLoadingRoutes(true);
         try {
             const recommendations = await fetchRecommendedRoutes({
                 locationLabel: selectedLocation || locationSearch,
-                selectedTagIds,
+                selectedTagIds: tags.filter((tag) => chosenPrefs.includes(tag.name)).map((tag) => tag.id),
                 userId,
                 availableTags: tags,
             });
@@ -308,8 +355,7 @@ const MyTour = () => {
             pendingRecommendationsRef.current = recommendations;
             const suggestedName = recommendations[0]?.route?.name?.trim();
             setTourName(suggestedName || '');
-            closeModal('preference');
-            openModal('name');
+            handoffModal('preference', 'name');
         } catch (error) {
             if (requestId !== routeRequestId.current) return;
             const message =
@@ -324,6 +370,7 @@ const MyTour = () => {
     };
 
     const createTourFromRecommendations = (nameOverride?: string) => {
+        if (tourNavigationInFlightRef.current) return;
         const recommendationsSnapshot = pendingRecommendationsRef.current.length > 0
             ? pendingRecommendationsRef.current
             : pendingRecommendations;
@@ -340,26 +387,44 @@ const MyTour = () => {
             selectedLocation ||
             locationSearch;
 
+        tourNavigationInFlightRef.current = true;
+        pendingSuggestionNavigationRef.current = {
+            tourName: tourNameSnapshot,
+            cityLabel,
+            recommendations: recommendationsSnapshot,
+            selectedTagIds: tags.filter((tag) => selectedPrefs.includes(tag.name)).map((tag) => tag.id),
+        };
+        setTransitioningToSuggestion(true);
         closeModal('name');
-        setPendingRecommendations([]);
-        setSelectedPrefs([]);
-        setTourName('');
-        setLocationSearch('');
-        setSelectedLocation('');
-        setLocationSuggestions([]);
-        pendingRecommendationsRef.current = [];
-
-        if (tourSuggestionTimerRef.current) {
-            clearTimeout(tourSuggestionTimerRef.current);
+        if (Platform.OS === 'android') {
+            if (tourSuggestionTimerRef.current) clearTimeout(tourSuggestionTimerRef.current);
+            tourSuggestionTimerRef.current = setTimeout(finishSuggestionNavigation, 320);
         }
-        tourSuggestionTimerRef.current = setTimeout(() => {
-            tourSuggestionTimerRef.current = null;
-            navigation.push('TourSuggestion', {
-                tourName: tourNameSnapshot,
-                cityLabel,
-                recommendations: recommendationsSnapshot,
-            });
-        }, 250);
+    };
+
+    const finishSuggestionNavigation = () => {
+        const nextParams = pendingSuggestionNavigationRef.current;
+        if (!nextParams) return;
+        pendingSuggestionNavigationRef.current = null;
+        if (tourSuggestionTimerRef.current) clearTimeout(tourSuggestionTimerRef.current);
+        tourSuggestionTimerRef.current = null;
+        requestAnimationFrame(() => {
+            try {
+                navigation.push('TourSuggestion', nextParams);
+                setPendingRecommendations([]);
+                pendingRecommendationsRef.current = [];
+                setSelectedPrefs([]);
+                setTourName('');
+                setLocationSearch('');
+                setSelectedLocation('');
+                setLocationSuggestions([]);
+            } catch (error) {
+                tourNavigationInFlightRef.current = false;
+                setTransitioningToSuggestion(false);
+                openModal('name');
+                showError('Could not open tour', error instanceof Error ? error.message : 'Please try again.');
+            }
+        });
     };
 
     const handleNameConfirm = (nextName?: string) => {
@@ -515,6 +580,7 @@ const MyTour = () => {
                     status: tour.status,
                     scheduledDate: tour.scheduledDate || null,
                     isSavedTour: true,
+                    savedTour: tour,
                     updatedAt: tour.updatedAt || tour.createdAt || '',
                     createdAt: tour.createdAt || tour.updatedAt || '',
                     places: tourPlaces,
@@ -756,8 +822,18 @@ const MyTour = () => {
     }, [loadSavedTours, userId]);
 
     const handleStartTour = async (tour: RouteCardState) => {
+        let initialLocation: {
+            latitude: number;
+            longitude: number;
+            accuracy: number;
+            timestamp: number;
+        } | undefined;
         if (tour.status !== 'completed') {
-            if (!(await checkInternetConnection())) {
+            const online = await withTourActionTimeout(
+                checkInternetConnection(),
+                5_000,
+            ).catch(() => false);
+            if (!online) {
                 // Starting/resuming has not changed tour state yet, so the
                 // user may cancel this prompt. A fresh native connectivity
                 // check runs again on every Start/Resume tap.
@@ -765,50 +841,118 @@ const MyTour = () => {
                 return;
             }
 
-            const permitted = await requestLocationPermission(true);
-            let locationReady = permitted;
-
-            if (permitted) {
-                const nativeStatus = await getNativeTourLocationStatus();
-                if (nativeStatus) {
-                    locationReady = nativeStatus.locationEnabled !== false;
-                } else {
-                    // iOS and older Android builds do not expose the native
-                    // provider status. Require a real position before start.
-                    try {
-                        await getCurrentPosition({
-                            enableHighAccuracy: false,
-                            timeout: 6000,
-                            maximumAge: 15_000,
-                        });
-                        locationReady = true;
-                    } catch {
-                        locationReady = false;
-                    }
-                }
-            }
-
-            if (!locationReady) {
+            const permissionReady = await requestLocationPermission(true);
+            if (!permissionReady) {
                 showLocationRequiredAlert();
                 return;
+            }
+
+            // A permission grant and an enabled GPS switch do not prove that
+            // this is the user's current position. Require a fresh, accurate
+            // fix before starting so a cached/emulator location cannot silently
+            // anchor the tour to a different city.
+            try {
+                const nativeStatus = await getNativeTourLocationStatus();
+                if (nativeStatus?.locationEnabled === false) {
+                    showLocationRequiredAlert();
+                    return;
+                }
+
+                const position = await withTourActionTimeout(getCurrentPosition({
+                    enableHighAccuracy: true,
+                    timeout: 10_000,
+                    maximumAge: 0,
+                    distanceFilter: 0,
+                }), 12_000);
+                const { latitude, longitude, accuracy } = position.coords || {};
+                const timestamp = Number(position.timestamp);
+                const age = Date.now() - timestamp;
+                if (
+                    !Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
+                    !Number.isFinite(longitude) || Math.abs(longitude) > 180 ||
+                    !Number.isFinite(accuracy) || accuracy <= 0 ||
+                    accuracy > TOUR_START_FIX_MAX_ACCURACY_METERS ||
+                    !Number.isFinite(timestamp) || age < -5_000 ||
+                    age > TOUR_START_FIX_MAX_AGE_MS
+                ) {
+                    // Do not anchor the tour to a stale or low-quality fix.
+                    // The active screen will keep waiting for a valid GPS update.
+                } else {
+                    initialLocation = { latitude, longitude, accuracy, timestamp };
+                }
+            } catch {
+                // A slow first GPS fix should not be mistaken for disabled
+                // location. The active screen continues tracking and waiting.
             }
         }
 
         const now = new Date().toISOString();
 
-        if (tour.status !== 'completed' && tour.status !== 'active') {
-            const conflicting = savedTourCards.find(
-                (other) =>
-                    other.cardId !== tour.cardId &&
-                    (other.status === 'active' || other.status === 'paused')
+        if (tour.status !== 'completed' && userId) {
+            let latestTours: SavedTour[];
+            try {
+                latestTours = await withTourActionTimeout(
+                    fetchUserTours(userId, { serverOnly: true }),
+                    8_000,
+                );
+            } catch {
+                showError('Unable to Check Active Tours', 'Please check your connection and try again.');
+                return;
+            }
+
+            const conflicting = latestTours.find((other) =>
+                (other.status === 'active' || other.status === 'paused') &&
+                (tour.tourId ? other.id !== tour.tourId : other.id !== tour.cardId)
             );
             if (conflicting) {
-                CustomAlert.alert(
-                    'Another Tour In Progress',
-                    `You already have a tour in progress (“${conflicting.displayName}”). End it before starting a new one.`,
-                    [{ text: 'OK' }]
+                // Repair duplicate active records left by older/racing starts
+                // only when no other paused tour is in progress. A paused tour
+                // must be ended/deleted before another tour can be opened.
+                const conflictingPausedTour = latestTours.some((other) =>
+                    other.status === 'paused' &&
+                    (tour.tourId ? other.id !== tour.tourId : other.id !== tour.cardId)
                 );
-                return;
+                if (
+                    tour.status === 'active' &&
+                    tour.tourId &&
+                    conflicting.status === 'active' &&
+                    !conflictingPausedTour
+                ) {
+                    try {
+                        await rescheduleOtherActiveTours({
+                            userId,
+                            excludeTourId: tour.tourId,
+                            scheduledDate: now,
+                        });
+                    } catch {
+                        showError('Unable to Fix Active Tours', 'Please check your connection and try again.');
+                        return;
+                    }
+                    const scheduledAt = now;
+                    latestTours
+                        .filter((other) => other.status === 'active' && other.id !== tour.tourId)
+                        .forEach((other) => {
+                            localStatusOverrides.current.set(other.id, {
+                                status: 'scheduled',
+                                updatedAt: scheduledAt,
+                            });
+                        });
+                    setSavedTourCards((previous) =>
+                        previous.map((item) =>
+                            item.tourId && item.tourId !== tour.tourId &&
+                            latestTours.some((other) => other.id === item.tourId && other.status === 'active')
+                                ? { ...item, status: 'scheduled', scheduledDate: scheduledAt, updatedAt: scheduledAt }
+                                : item
+                        )
+                    );
+                } else {
+                    CustomAlert.alert(
+                        'Another Tour In Progress',
+                        `Another tour (“${conflicting.title || 'Your saved tour'}”) is ${conflicting.status}. End or delete it before starting this one.`,
+                        [{ text: 'OK' }]
+                    );
+                    return;
+                }
             }
         }
 
@@ -834,12 +978,22 @@ const MyTour = () => {
             extraPlaceIds: tour.extraPlaces.map((place) => place.id),
             removedPlaceIds: tour.removedPlaceIds,
             tourId: tour.tourId || undefined,
+            initialSavedTour: tour.savedTour,
+            initialLocation,
+            initialRouteDetails: tour.savedTour ? {
+                route: tour.route,
+                places: tour.places,
+                events: tour.events,
+                favoritePlace: tour.favoritePlace,
+                favoritePlaces: tour.favoritePlaces,
+                matchedTagCount: tour.matchedTagCount,
+            } : undefined,
             autoStart: tour.status !== 'completed',
             // Synchronous hint for TabNavigator's tabPress guard so the
             // alert fires on the very first tab tap after opening an
-            // already-active tour. The effect in MyTourStart keeps this
+            // active or resumed tour. The effect in MyTourStart keeps this
             // param in sync as tourStarted toggles afterwards.
-            tourActive: tour.status === 'active',
+            tourActive: tour.status !== 'completed',
             isEdited:
                 Boolean(tour.isSavedTour) ||
                 tour.extraPlaces.length > 0 ||
@@ -848,7 +1002,7 @@ const MyTour = () => {
 
         if (!userId || tour.status === 'completed') return;
 
-        return (async () => {
+        (async () => {
             try {
                 const existingSavedTour = tour.tourId
                     ? await fetchUserTourById(tour.tourId)
@@ -940,7 +1094,6 @@ const MyTour = () => {
                                     : item
                             )
                         );
-                        selectFilter('Completed');
 
                         if (!userId || !tour.tourId) return;
 
@@ -1440,32 +1593,35 @@ const MyTour = () => {
                 onSearchChange={setLocationSearch}
                 loadingSuggestions={loadingSuggestions}
                 onClose={() => closeModal('location')}
+                onDismiss={() => finishModalHandoff('location')}
                 onNext={(location) => {
                     setSelectedLocation(location);
-                    closeModal('location');
-                    openModal('preference');
+                    handoffModal('location', 'preference');
                 }}
             />
 
             <PreferenceModal
                 visible={modals.preference}
                 loading={loadingRoutes}
+                deferSelection
                 preferences={tagNames}
                 selectedPrefs={selectedPrefs}
                 togglePreference={togglePreference}
                 clearAll={() => setSelectedPrefs([])}
-                onClose={() => {
+                onClose={(chosenPrefs) => {
+                    setSelectedPrefs(chosenPrefs);
                     cancelRouteRequest();
                     closeModal('preference');
                 }}
+                onDismiss={() => finishModalHandoff('preference')}
                 mode="myTour"
                 showTwoButtons
                 secondaryLabel="Back"
                 primaryLabel="Next"
-                onSecondary={() => {
+                onSecondary={(chosenPrefs) => {
+                    setSelectedPrefs(chosenPrefs);
                     cancelRouteRequest();
-                    closeModal('preference');
-                    openModal('location');
+                    handoffModal('preference', 'location');
                 }}
                 onPrimary={handleOpenNameModal}
             />
@@ -1477,7 +1633,15 @@ const MyTour = () => {
                 onClose={() => closeModal('name')}
                 onConfirm={(nextName) => handleNameConfirm(nextName)}
                 onUpdateLater={handleUpdateLater}
+                onDismiss={finishSuggestionNavigation}
             />
+
+            {transitioningToSuggestion ? (
+                <View style={styles.transitionOverlay}>
+                    <ActivityIndicator size="large" color={COLORS.BUTTON_COLOR} />
+                    <Text style={styles.transitionText}>Opening your tour…</Text>
+                </View>
+            ) : null}
 
         </View>
     );
@@ -1489,6 +1653,23 @@ const styles = StyleSheet.create({
     container: {
         flex: 1,
         backgroundColor: '#F9F9F9',
+    },
+    transitionOverlay: {
+        position: 'absolute',
+        top: 0,
+        right: 0,
+        bottom: 0,
+        left: 0,
+        backgroundColor: '#F9F9F9',
+        alignItems: 'center',
+        justifyContent: 'center',
+        zIndex: 10,
+    },
+    transitionText: {
+        marginTop: 14,
+        color: COLORS.TEXT_PRIMARY,
+        fontSize: FONT_SIZE.TEXT,
+        fontFamily: FONT_FAMILY.InterTight_Medium,
     },
     loaderWrap: {
         flex: 1,

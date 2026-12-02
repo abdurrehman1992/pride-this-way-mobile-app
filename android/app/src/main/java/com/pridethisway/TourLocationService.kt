@@ -59,10 +59,11 @@ class TourLocationService : Service() {
         .putLong("longitude_e6", (location.longitude * 1_000_000.0).toLong())
         .putFloat("accuracy", location.accuracy)
         .putFloat("speed", if (location.hasSpeed()) location.speed else -1f)
+        .putLong("fixTimestamp", location.time)
         .putLong("timestamp", now)
         .apply()
       appendTracePoint(location, now)
-      checkDestinationProximity(location)
+      checkDestinationProximity(this@TourLocationService, location)
 
       emitLocation(
         type = "update",
@@ -115,7 +116,7 @@ class TourLocationService : Service() {
     createNotificationChannel()
     startForegroundWithLocationType()
     // A running tour replaces an earlier "tracking stopped" alert.
-    getSystemService(NotificationManager::class.java).cancel(ALERT_NOTIFICATION_ID)
+    getSystemService(NotificationManager::class.java).cancel(STOPPED_ALERT_NOTIFICATION_ID)
     application.registerActivityLifecycleCallbacks(activityCallbacks)
   }
 
@@ -208,6 +209,7 @@ class TourLocationService : Service() {
   private fun stopTracking() {
     handler.removeCallbacks(providerPoll)
     removeUpdates()
+    clearArrivalNotification(this)
     getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
       .putBoolean("tracking", false)
       .putBoolean("taskRemovedWhileTracking", false)
@@ -319,7 +321,7 @@ class TourLocationService : Service() {
       .setSmallIcon(android.R.drawable.ic_menu_mylocation)
       .setOngoing(true)
       .setCategory(Notification.CATEGORY_SERVICE)
-      .apply { launchAppIntent()?.let(::setContentIntent) }
+      .apply { launchAppIntent(this@TourLocationService)?.let(::setContentIntent) }
       .build()
   }
 
@@ -327,70 +329,6 @@ class TourLocationService : Service() {
     // Same id as the foreground notification: replaced, never a second one.
     getSystemService(NotificationManager::class.java)
       .notify(NOTIFICATION_ID, buildTourNotification(appVisible))
-  }
-
-  private fun launchAppIntent(): PendingIntent? =
-    packageManager.getLaunchIntentForPackage(packageName)?.let {
-      PendingIntent.getActivity(
-        this,
-        0,
-        it,
-        PendingIntent.FLAG_UPDATE_CURRENT or
-          (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0),
-      )
-    }
-
-  private fun showTourAlert(title: String, text: String) {
-    if (Build.VERSION.SDK_INT >= 33 &&
-      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-      PackageManager.PERMISSION_GRANTED
-    ) {
-      return
-    }
-    val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      Notification.Builder(this, ALERT_CHANNEL_ID)
-    } else {
-      @Suppress("DEPRECATION")
-      Notification.Builder(this).setPriority(Notification.PRIORITY_HIGH)
-    }
-    val notification = builder
-      .setContentTitle(title)
-      .setContentText(text)
-      .setStyle(Notification.BigTextStyle().bigText(text))
-      .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-      .setAutoCancel(true)
-      // Own group: otherwise Android bundles it with the silent ongoing tour
-      // notification and the warning is hidden inside that bundle.
-      .setGroup(ALERT_GROUP_KEY)
-      .apply { launchAppIntent()?.let(::setContentIntent) }
-      .build()
-    getSystemService(NotificationManager::class.java).notify(ALERT_NOTIFICATION_ID, notification)
-  }
-
-  private fun checkDestinationProximity(location: Location) {
-    val preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-    if (!preferences.contains("notificationDestinationLatitude") ||
-      !preferences.contains("notificationDestinationLongitude") ||
-      preferences.getBoolean("notificationDestinationEntered", false)
-    ) {
-      return
-    }
-
-    val destination = Location("tour-destination").apply {
-      latitude = preferences.getString("notificationDestinationLatitude", null)?.toDoubleOrNull() ?: return
-      longitude = preferences.getString("notificationDestinationLongitude", null)?.toDoubleOrNull() ?: return
-    }
-    val distanceMeters = location.distanceTo(destination)
-    if (distanceMeters > 100f) return
-
-    val title = preferences.getString("notificationDestinationTitle", null)
-      ?.takeIf { it.isNotBlank() }
-      ?: "your destination"
-    preferences.edit().putBoolean("notificationDestinationEntered", true).apply()
-    showTourAlert(
-      "You can verify your visit",
-      "$title is within 100 meters. You can scan and verify it now.",
-    )
   }
 
   override fun onDestroy() {
@@ -411,8 +349,10 @@ class TourLocationService : Service() {
     stopTracking()
     handler.removeCallbacks(showLeftAppWarning)
     showTourAlert(
+      this,
       "Location tracking stopped",
       "You closed Pride This Way, so your tour location is no longer tracked. Open the app to continue your tour.",
+      STOPPED_ALERT_NOTIFICATION_ID,
     )
     stopForeground(STOP_FOREGROUND_REMOVE)
     stopSelf()
@@ -434,9 +374,102 @@ class TourLocationService : Service() {
 
     private const val TAG = "TourLocationService"
     private const val ALERT_CHANNEL_ID = "tour_tracking_alerts"
-    private const val ALERT_NOTIFICATION_ID = 4202
+    private const val STOPPED_ALERT_NOTIFICATION_ID = 4202
+    private const val ARRIVAL_NOTIFICATION_ID = 4203
     private const val ALERT_GROUP_KEY = "com.pridethisway.TOUR_TRACKING_ALERT"
     private const val LEFT_APP_WARNING_DELAY_MS = 700L
+    private const val ARRIVAL_FIX_MAX_AGE_MS = 15_000L
+
+    fun clearArrivalNotification(context: Context) {
+      context.getSystemService(NotificationManager::class.java)
+        .cancel(ARRIVAL_NOTIFICATION_ID)
+    }
+
+    private fun launchAppIntent(context: Context): PendingIntent? =
+      context.packageManager.getLaunchIntentForPackage(context.packageName)?.let {
+        PendingIntent.getActivity(
+          context,
+          0,
+          it,
+          PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0),
+        )
+      }
+
+    private fun showTourAlert(
+      context: Context,
+      title: String,
+      text: String,
+      notificationId: Int,
+    ): Boolean {
+      if (Build.VERSION.SDK_INT >= 33 &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+        PackageManager.PERMISSION_GRANTED
+      ) return false
+
+      val manager = context.getSystemService(NotificationManager::class.java)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        manager.createNotificationChannel(
+          NotificationChannel(ALERT_CHANNEL_ID, "Tour tracking alerts", NotificationManager.IMPORTANCE_HIGH)
+        )
+      }
+      val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Notification.Builder(context, ALERT_CHANNEL_ID)
+      } else {
+        @Suppress("DEPRECATION")
+        Notification.Builder(context).setPriority(Notification.PRIORITY_HIGH)
+      }
+      val notification = builder
+        .setContentTitle(title)
+        .setContentText(text)
+        .setStyle(Notification.BigTextStyle().bigText(text))
+        .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+        .setAutoCancel(true)
+        // Keep the arrival alert separate from the quiet ongoing tour notification.
+        .setGroup(ALERT_GROUP_KEY)
+        .apply { launchAppIntent(context)?.let(::setContentIntent) }
+        .build()
+      manager.notify(notificationId, notification)
+      return true
+    }
+
+    // Called by both the background service and the active screen's GPS feed.
+    // The shared entered flag ensures the two sources cannot show duplicate alerts.
+    @Synchronized
+    fun checkDestinationProximity(context: Context, location: Location): Boolean {
+      val now = System.currentTimeMillis()
+      if (!location.latitude.isFinite() || !location.longitude.isFinite() ||
+        !location.hasAccuracy() || !location.accuracy.isFinite() ||
+        location.accuracy <= 0f || location.accuracy > 100f ||
+        location.time <= 0L || location.time > now + 5_000L ||
+        now - location.time > ARRIVAL_FIX_MAX_AGE_MS
+      ) return false
+
+      val preferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      if (!preferences.getBoolean("tracking", false) ||
+        !preferences.contains("notificationDestinationLatitude") ||
+        !preferences.contains("notificationDestinationLongitude") ||
+        preferences.getBoolean("notificationDestinationEntered", false)
+      ) return false
+
+      val destination = Location("tour-destination").apply {
+        latitude = preferences.getString("notificationDestinationLatitude", null)?.toDoubleOrNull() ?: return false
+        longitude = preferences.getString("notificationDestinationLongitude", null)?.toDoubleOrNull() ?: return false
+      }
+      if (location.distanceTo(destination) > 100f) return false
+
+      val title = preferences.getString("notificationDestinationTitle", null)
+        ?.takeIf { it.isNotBlank() } ?: "your destination"
+      if (!showTourAlert(
+          context,
+          "You can verify your visit",
+          "$title is within 100 meters. You can scan and verify it now.",
+          ARRIVAL_NOTIFICATION_ID,
+        )) return false
+
+      preferences.edit().putBoolean("notificationDestinationEntered", true).apply()
+      return true
+    }
 
     // Navigation rate while the tour UI is visible.
     private const val FOREGROUND_GPS_INTERVAL_MS = 1_000L

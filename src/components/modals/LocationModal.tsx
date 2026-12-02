@@ -13,6 +13,7 @@ import {
     Platform,
     ActivityIndicator,
     Animated,
+    Easing,
     PanResponder,
     KeyboardAvoidingView,
     StatusBar,
@@ -40,6 +41,7 @@ import { FONT_FAMILY, FONT_SIZE } from "../../constants/fonts";
 interface Props {
     visible: boolean;
     onClose: () => void;
+    onDismiss?: () => void;
     onNext: (location: string) => void;
     title?: string;
     locations?: string[];
@@ -97,6 +99,7 @@ const isCityOnlyLabel = (value: string) => {
 const LocationModal: React.FC<Props> = ({
     visible,
     onClose,
+    onDismiss,
     onNext,
     title = "Select Your Location",
     locations,
@@ -157,14 +160,13 @@ const LocationModal: React.FC<Props> = ({
 
     useEffect(() => {
         if (visible) {
-            Animated.spring(panY, {
-                toValue: 0,
-                useNativeDriver: true,
-                tension: 50,
-                friction: 10,
-            }).start();
-        } else {
             panY.setValue(1000);
+            Animated.timing(panY, {
+                toValue: 0,
+                duration: 280,
+                easing: Easing.out(Easing.cubic),
+                useNativeDriver: true,
+            }).start();
         }
     }, [visible, panY]);
 
@@ -376,6 +378,7 @@ const LocationModal: React.FC<Props> = ({
             statusBarTranslucent={Platform.OS === 'android'}
             animationType="fade"
             onRequestClose={closeWithAnimation}
+            onDismiss={onDismiss}
         >
             {visible && Platform.OS === 'android' ? (
                 <StatusBar
@@ -456,7 +459,7 @@ const LocationModal: React.FC<Props> = ({
                     <ActionTouchable
                         style={styles.currentLocation}
                         onPress={() => {
-                            void getCurrentLocation();
+                            getCurrentLocation();
                         }}
                         disabled={loadingLocation}
                     >

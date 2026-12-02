@@ -14,6 +14,7 @@ type Props = Omit<TouchableOpacityProps, 'onPress'> & {
   onPress?: (event: GestureResponderEvent) => unknown;
   loading?: boolean;
   loaderColor?: string;
+  showLoader?: boolean;
 };
 
 // Keep the original children mounted so an in-button loader never changes
@@ -25,6 +26,7 @@ export default function ActionTouchable({
   children,
   style,
   loaderColor,
+  showLoader = true,
   accessibilityState,
   ...props
 }: Props) {
@@ -82,7 +84,7 @@ export default function ActionTouchable({
       }}
     >
       {children}
-      {busy && (
+      {busy && showLoader && (
         <View
           pointerEvents="none"
           style={[

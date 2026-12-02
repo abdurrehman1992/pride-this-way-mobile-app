@@ -10,7 +10,6 @@ import {
 import { COLORS } from "../../constants/colors";
 import {
   EventIcon,
-  FoodTabIcon,
   HeartIcon,
   LocationIcon,
   MusicTabIcon,
@@ -43,6 +42,10 @@ type PlacesAroundCardProps = {
   showFullText?: boolean;
   timeColor?: string;
   onPress?: () => void;
+  onPressIn?: () => void;
+  onPressOut?: () => void;
+  showPressLoader?: boolean;
+  showFavorite?: boolean;
 };
 
 const PlacesArroundCard: React.FC<PlacesAroundCardProps> = ({
@@ -63,9 +66,12 @@ const PlacesArroundCard: React.FC<PlacesAroundCardProps> = ({
   showFullText = false,
   timeColor = COLORS.TEXT_GREEN,
   onPress,
+  onPressIn,
+  onPressOut,
+  showPressLoader = true,
+  showFavorite = true,
 }) => {
   const [imageFailed, setImageFailed] = useState(false);
-  const [prefetching, setPrefetching] = useState(false);
   const { addToFavorites, removeFromFavorites, isFavorite } = useFavorites();
   const favorite = isFavorite(id);
 
@@ -79,16 +85,13 @@ const PlacesArroundCard: React.FC<PlacesAroundCardProps> = ({
   useEffect(() => {
     let mounted = true;
     if (typeof image === 'string' && !imageFailed) {
-      setPrefetching(true);
       // Prefetch to warm Android cache and follow redirects
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const { Image } = require('react-native');
       const tryPrefetch = async (url: string) => {
         try {
           const sanitized = sanitizeImageUrl(url) || url;
           const ok = await Image.prefetch(sanitized);
           if (ok) return true;
-        } catch (err) {}
+        } catch {}
         try {
           const resp = await fetch(url);
           const finalUrl = resp.url || url;
@@ -96,8 +99,8 @@ const PlacesArroundCard: React.FC<PlacesAroundCardProps> = ({
           try {
             const ok2 = await Image.prefetch(sanitized2);
             if (ok2) return true;
-          } catch (e) {}
-        } catch (e) {}
+          } catch {}
+        } catch {}
         return false;
       };
 
@@ -105,13 +108,11 @@ const PlacesArroundCard: React.FC<PlacesAroundCardProps> = ({
         .then((succeeded) => {
           if (mounted) {
             if (!succeeded) setImageFailed(true);
-            setPrefetching(false);
           }
         })
         .catch(() => {
           if (mounted) {
             setImageFailed(true);
-            setPrefetching(false);
           }
         });
     }
@@ -175,6 +176,9 @@ const PlacesArroundCard: React.FC<PlacesAroundCardProps> = ({
     <ActionTouchable
       activeOpacity={0.9}
       onPress={onPress}
+      onPressIn={onPressIn}
+      onPressOut={onPressOut}
+      showLoader={showPressLoader}
       style={[{ ...styles.container, height: containerHeight }, { width: width ?? "100%" }, variant === "compact" && styles.containerCompact, showFullText && styles.fullTextContainer]}
     >
       <View style={styles.topSection}>
@@ -214,9 +218,11 @@ const PlacesArroundCard: React.FC<PlacesAroundCardProps> = ({
           <Text style={styles.description} numberOfLines={showFullText ? undefined : 1}>{description}</Text>
         </View>
 
-        <ActionTouchable style={styles.heartIcon} onPress={handleHeartPress}>
-          {favorite ? <RedHeartIcon width={15} height={13} /> : <HeartIcon width={15} height={13} />}
-        </ActionTouchable>
+        {showFavorite ? (
+          <ActionTouchable style={styles.heartIcon} onPress={handleHeartPress}>
+            {favorite ? <RedHeartIcon width={15} height={13} /> : <HeartIcon width={15} height={13} />}
+          </ActionTouchable>
+        ) : null}
       </View>
 
       {!hideDivider && <View style={styles.divider} />}

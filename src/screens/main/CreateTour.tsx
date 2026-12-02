@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator } from 'react-native';
-import { useNavigation } from '@react-navigation/native';
+import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Platform } from 'react-native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { useSelector } from 'react-redux';
 import TopHeader from '../../components/Home/TopHeader';
@@ -47,6 +47,10 @@ const CreateTour: React.FC = () => {
     const routeRequestId = useRef(0);
     const routeRequestInFlight = useRef(false);
     const tourNavigationInFlight = useRef(false);
+    const modalHandoffRef = useRef<{ from: 'location' | 'preference'; to: 'location' | 'preference' | 'name' } | null>(null);
+    const modalHandoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const suggestionNavigationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const pendingSuggestionNavigationRef = useRef<MyTourStackParamList['TourSuggestion'] | null>(null);
     const [pendingRecommendations, setPendingRecommendations] = useState<RecommendedRoute[]>([]);
 
     const tagNames = useMemo(() => tags.map((tag) => tag.name), [tags]);
@@ -72,7 +76,37 @@ const CreateTour: React.FC = () => {
             .catch(() => setTags([]));
     }, []);
 
-    useEffect(() => () => { routeRequestId.current += 1; }, []);
+    useEffect(() => () => {
+        routeRequestId.current += 1;
+        if (modalHandoffTimerRef.current) clearTimeout(modalHandoffTimerRef.current);
+        if (suggestionNavigationTimerRef.current) clearTimeout(suggestionNavigationTimerRef.current);
+    }, []);
+
+    useFocusEffect(useCallback(() => {
+        // A discarded suggestion returns here; restore the create screen
+        // instead of leaving its transition cover on top.
+        tourNavigationInFlight.current = false;
+        setTransitioningToSuggestion(false);
+    }, []));
+
+    const finishModalHandoff = (from: 'location' | 'preference') => {
+        const handoff = modalHandoffRef.current;
+        if (!handoff || handoff.from !== from) return;
+        modalHandoffRef.current = null;
+        if (modalHandoffTimerRef.current) clearTimeout(modalHandoffTimerRef.current);
+        modalHandoffTimerRef.current = null;
+        setModals({ location: handoff.to === 'location', preference: handoff.to === 'preference', name: handoff.to === 'name' });
+    };
+
+    const handoffModal = (from: 'location' | 'preference', to: 'location' | 'preference' | 'name') => {
+        modalHandoffRef.current = { from, to };
+        setModals({ location: false, preference: false, name: false });
+        // iOS calls onDismiss. Android needs a short fallback after the native fade.
+        if (Platform.OS === 'android') {
+            if (modalHandoffTimerRef.current) clearTimeout(modalHandoffTimerRef.current);
+            modalHandoffTimerRef.current = setTimeout(() => finishModalHandoff(from), 320);
+        }
+    };
 
     const cancelRouteRequest = () => {
         routeRequestId.current += 1;
@@ -107,14 +141,15 @@ const CreateTour: React.FC = () => {
         };
     }, [locationQuery, modals.location]);
 
-    const handleOpenNameModal = async () => {
+    const handleOpenNameModal = async (chosenPrefs: string[] = selectedPrefs) => {
         if (routeRequestInFlight.current) return;
+        setSelectedPrefs(chosenPrefs);
         if (!selectedLocation.trim()) {
             CustomAlert.alert('Please select a location', 'Choose a location first before creating a tour.');
             return;
         }
 
-        if (!selectedPrefs.length) {
+        if (!chosenPrefs.length) {
             CustomAlert.alert('Select at least one preference', 'Please choose at least one preference before continuing.');
             return;
         }
@@ -125,7 +160,7 @@ const CreateTour: React.FC = () => {
         try {
             const recommendations = await fetchRecommendedRoutes({
                 locationLabel: selectedLocation || locationSearch,
-                selectedTagIds,
+                selectedTagIds: tags.filter((tag) => chosenPrefs.includes(tag.name)).map((tag) => tag.id),
                 userId,
                 availableTags: tags,
             });
@@ -139,8 +174,7 @@ const CreateTour: React.FC = () => {
             setPendingRecommendations(recommendations);
             const suggestedName = recommendations[0]?.route?.name?.trim();
             setTourName(suggestedName || '');
-            closeModal('preference');
-            openModal('name');
+            handoffModal('preference', 'name');
         } catch (error) {
             if (requestId !== routeRequestId.current) return;
             const message =
@@ -166,19 +200,29 @@ const CreateTour: React.FC = () => {
             selectedLocation ||
             locationSearch;
 
-        // Keep a transition screen behind the dismissing native modal so
-        // Create New Tour does not flash before TourSuggestion mounts.
         tourNavigationInFlight.current = true;
+        pendingSuggestionNavigationRef.current = {
+            tourName: tourNameSnapshot,
+            cityLabel,
+            recommendations: recommendationsSnapshot,
+            selectedTagIds,
+        };
         setTransitioningToSuggestion(true);
         closeModal('name');
+        if (Platform.OS === 'android') {
+            suggestionNavigationTimerRef.current = setTimeout(finishSuggestionNavigation, 320);
+        }
+    };
+
+    const finishSuggestionNavigation = () => {
+        const nextParams = pendingSuggestionNavigationRef.current;
+        if (!nextParams) return;
+        pendingSuggestionNavigationRef.current = null;
+        if (suggestionNavigationTimerRef.current) clearTimeout(suggestionNavigationTimerRef.current);
+        suggestionNavigationTimerRef.current = null;
         requestAnimationFrame(() => {
             try {
-                navigation.replace('TourSuggestion', {
-                    tourName: tourNameSnapshot,
-                    cityLabel,
-                    recommendations: recommendationsSnapshot,
-                    selectedTagIds,
-                });
+                navigation.push('TourSuggestion', nextParams);
             } catch (error) {
                 tourNavigationInFlight.current = false;
                 setTransitioningToSuggestion(false);
@@ -228,32 +272,35 @@ const CreateTour: React.FC = () => {
                 onSearchChange={setLocationSearch}
                 loadingSuggestions={loadingSuggestions}
                 onClose={() => closeModal('location')}
+                onDismiss={() => finishModalHandoff('location')}
                 onNext={(location) => {
                     setSelectedLocation(location);
-                    closeModal('location');
-                    openModal('preference');
+                    handoffModal('location', 'preference');
                 }}
             />
 
             <PreferenceModal
                 visible={modals.preference}
                 loading={loadingRoutes}
+                deferSelection
                 preferences={tagNames}
                 selectedPrefs={selectedPrefs}
                 togglePreference={togglePreference}
                 clearAll={() => setSelectedPrefs([])}
-                onClose={() => {
+                onClose={(chosenPrefs) => {
+                    setSelectedPrefs(chosenPrefs);
                     cancelRouteRequest();
                     closeModal('preference');
                 }}
+                onDismiss={() => finishModalHandoff('preference')}
                 mode="myTour"
                 showTwoButtons
                 secondaryLabel="Back"
                 primaryLabel="Next"
-                onSecondary={() => {
+                onSecondary={(chosenPrefs) => {
+                    setSelectedPrefs(chosenPrefs);
                     cancelRouteRequest();
-                    closeModal('preference');
-                    openModal('location');
+                    handoffModal('preference', 'location');
                 }}
                 onPrimary={handleOpenNameModal}
             />
@@ -265,6 +312,7 @@ const CreateTour: React.FC = () => {
                 onClose={() => closeModal('name')}
                 onConfirm={(nextName) => handleNameConfirm(nextName)}
                 onUpdateLater={handleUpdateLater}
+                onDismiss={finishSuggestionNavigation}
             />
             {transitioningToSuggestion ? (
                 <View style={styles.transitionOverlay}>
