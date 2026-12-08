@@ -1,11 +1,43 @@
 import { PermissionsAndroid, Platform } from 'react-native';
-import messaging from '@react-native-firebase/messaging';
+import messaging, { type FirebaseMessagingTypes } from '@react-native-firebase/messaging';
+import auth from '@react-native-firebase/auth';
+import { parseInboxNotifications, recordInboxNotification, type InboxNotification } from './notificationInbox';
 import firestore from '@react-native-firebase/firestore';
 
 const USERS_COLLECTION = 'users';
 // Read by the backend (functions/src/index.ts) to deliver tracking alerts.
 const FCM_TOKENS_FIELD = 'fcmTokens';
+const TRACKING_NOTIFICATIONS_FIELD = 'trackingNotifications';
 export const TOUR_TRACKING_ALERT_TYPE = 'tour_tracking_unavailable';
+
+export const recordPushNotification = async (message: FirebaseMessagingTypes.RemoteMessage) => {
+  const userId = auth().currentUser?.uid;
+  if (!userId || (message.data?.userId && message.data.userId !== userId)) return;
+  const title = message.notification?.title ?? message.data?.title;
+  const body = message.notification?.body ?? message.data?.body;
+  if ((!title && !body) || typeof title === 'object' || typeof body === 'object') return;
+  const createdAt = message.sentTime || Date.now();
+  const isTracking = message.data?.type === TOUR_TRACKING_ALERT_TYPE;
+  const serverId = message.data?.notificationId;
+  const id = isTracking && typeof serverId === 'string' && serverId
+    ? serverId
+    : `push:${isTracking ? 'tracking:' : ''}${message.messageId ?? `${createdAt}:${title}:${body}`}`;
+  await recordInboxNotification(userId, {
+    id,
+    title: title || 'Notification',
+    body: body || '',
+    createdAt,
+  });
+};
+
+export const subscribeToTrackingNotifications = (
+  userId: string,
+  onNotifications: (notifications: InboxNotification[]) => void,
+  onError: () => void,
+) =>
+  firestore().collection(USERS_COLLECTION).doc(userId).onSnapshot((snapshot) => {
+    onNotifications(parseInboxNotifications(snapshot.data()?.[TRACKING_NOTIFICATIONS_FIELD]));
+  }, onError);
 
 const DELETE_TOKEN_TIMEOUT_MS = 3_000;
 
@@ -80,6 +112,20 @@ export const subscribeToTrackingAlerts = (
   onAlert: (title: string, body: string) => void
 ) =>
   messaging().onMessage(async (message) => {
-    if (message.data?.type !== TOUR_TRACKING_ALERT_TYPE) return;
-    onAlert(message.notification?.title || '', message.notification?.body || '');
+    if (message.data?.userId && message.data.userId !== auth().currentUser?.uid) return;
+    await recordPushNotification(message);
+    const title = message.notification?.title;
+    const body = message.notification?.body;
+    if (title || body || message.data?.type === TOUR_TRACKING_ALERT_TYPE) onAlert(title || '', body || '');
   });
+
+
+export const subscribeToOpenedNotifications = () => {
+  const unsubscribe = messaging().onNotificationOpenedApp(message => {
+    void recordPushNotification(message);
+  });
+  void messaging().getInitialNotification().then(message => {
+    if (message) return recordPushNotification(message);
+  }).catch(() => undefined);
+  return unsubscribe;
+};

@@ -381,11 +381,11 @@ const MyTour = () => {
         }
         const tourNameSnapshot = nameOverride?.trim() || recommendationsSnapshot[0]?.route?.name || '';
         const cityLabel =
+            selectedLocation ||
+            locationSearch ||
             [recommendationsSnapshot[0]?.route?.city_name, recommendationsSnapshot[0]?.route?.country]
                 .filter(Boolean)
-                .join(', ') ||
-            selectedLocation ||
-            locationSearch;
+                .join(', ');
 
         tourNavigationInFlightRef.current = true;
         pendingSuggestionNavigationRef.current = {
@@ -901,23 +901,12 @@ const MyTour = () => {
             }
 
             const conflicting = latestTours.find((other) =>
-                (other.status === 'active' || other.status === 'paused') &&
+                other.status === 'active' &&
                 (tour.tourId ? other.id !== tour.tourId : other.id !== tour.cardId)
             );
             if (conflicting) {
-                // Repair duplicate active records left by older/racing starts
-                // only when no other paused tour is in progress. A paused tour
-                // must be ended/deleted before another tour can be opened.
-                const conflictingPausedTour = latestTours.some((other) =>
-                    other.status === 'paused' &&
-                    (tour.tourId ? other.id !== tour.tourId : other.id !== tour.cardId)
-                );
-                if (
-                    tour.status === 'active' &&
-                    tour.tourId &&
-                    conflicting.status === 'active' &&
-                    !conflictingPausedTour
-                ) {
+                // Repair duplicate active records left by older or concurrent starts.
+                if (tour.status === 'active' && tour.tourId) {
                     try {
                         await rescheduleOtherActiveTours({
                             userId,
@@ -948,7 +937,7 @@ const MyTour = () => {
                 } else {
                     CustomAlert.alert(
                         'Another Tour In Progress',
-                        `Another tour (“${conflicting.title || 'Your saved tour'}”) is ${conflicting.status}. End or delete it before starting this one.`,
+                        `Pause or end “${conflicting.title || 'Your saved tour'}” before starting this tour.`,
                         [{ text: 'OK' }]
                     );
                     return;
@@ -1586,7 +1575,7 @@ const MyTour = () => {
 
             <LocationModal
                 visible={modals.location}
-                title="Select Your Location"
+                title="Select Your City Location"
                 locations={locationSuggestions}
                 cityOnlyResults
                 searchValue={locationSearch}

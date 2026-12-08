@@ -3,10 +3,7 @@ import UserNotifications
 import React
 
 @objc(TourLocalNotification)
-final class TourLocalNotification: NSObject, RCTBridgeModule {
-  static func moduleName() -> String! {
-    "TourLocalNotification"
-  }
+final class TourLocalNotification: NSObject {
 
   @objc static func requiresMainQueueSetup() -> Bool {
     false
@@ -33,13 +30,33 @@ final class TourLocalNotification: NSObject, RCTBridgeModule {
     resolver resolve: @escaping RCTPromiseResolveBlock,
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
+    schedule(title, body: body, missedStop: false, resolver: resolve, rejecter: reject)
+  }
+
+  @objc(showMissedStop:body:resolver:rejecter:)
+  func showMissedStop(
+    _ title: String,
+    body: String,
+    resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
+    schedule(title, body: body, missedStop: true, resolver: resolve, rejecter: reject)
+  }
+
+  private func schedule(
+    _ title: String,
+    body: String,
+    missedStop: Bool,
+    resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
     let content = UNMutableNotificationContent()
     content.title = title
     content.body = body
-    content.sound = .default
+    content.sound = missedStop ? UNNotificationSound(named: UNNotificationSoundName("TourExit.wav")) : .default
 
     let request = UNNotificationRequest(
-      identifier: "destination-ready",
+      identifier: missedStop ? "destination-missed" : "destination-ready",
       content: content,
       trigger: nil
     )

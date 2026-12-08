@@ -106,6 +106,7 @@ export type SavedTourEventEntry = {
   visited: boolean;
   visitedAt: string | null;
   verifiedByGemini?: boolean;
+  verifiedByLocation?: boolean;
   verificationConfidence?: number;
   pointsEarned: number;
   proofImageUri?: string | null;
@@ -125,6 +126,7 @@ export type SavedTourPlace = {
   visited: boolean;
   visitedAt: string | null;
   verifiedByGemini?: boolean;
+  verifiedByLocation?: boolean;
   verificationConfidence?: number;
   pointsEarned: number;
   proofImageUri?: string | null;
@@ -381,6 +383,7 @@ const parseSavedTour = (
         verifiedByGemini: item.verifiedByGemini === undefined
           ? undefined
           : Boolean(item.verifiedByGemini),
+        verifiedByLocation: item.verifiedByLocation === true,
         verificationConfidence: Number(item.verificationConfidence || 0),
         pointsEarned: Number(item.pointsEarned || 0),
         proofImageUri: item.proofImageUri || null,
@@ -404,6 +407,7 @@ const parseSavedTour = (
       verifiedByGemini: item.verifiedByGemini === undefined
         ? undefined
         : Boolean(item.verifiedByGemini),
+      verifiedByLocation: item.verifiedByLocation === true,
       verificationConfidence: Number(item.verificationConfidence || 0),
       pointsEarned: Number(item.pointsEarned || 0),
       proofImageUri: item.proofImageUri || null,
@@ -802,10 +806,12 @@ export const fetchPlacesForLocation = async (
 export const fetchUpcomingEventSuggestions = async ({
   locationLabel,
   tagIds = [],
+  routeEventIds = [],
   limit = 20,
 }: {
   locationLabel: string;
   tagIds?: string[];
+  routeEventIds?: string[];
   limit?: number;
 }): Promise<FirebaseEvent[]> => {
   const now = new Date();
@@ -821,57 +827,44 @@ export const fetchUpcomingEventSuggestions = async ({
     (tagIds || []).map(canonicalTag).filter(Boolean)
   );
 
-  return snapshot.docs
+  const linkedEventIds = new Set(routeEventIds);
+  const startOfToday = new Date(now);
+  startOfToday.setHours(0, 0, 0, 0);
+  cutoff.setHours(23, 59, 59, 999);
+
+  const candidates = snapshot.docs
     .map((doc: FirebaseFirestoreTypes.QueryDocumentSnapshot) =>
       parseEvent(doc.id, doc.data())
     )
-    .filter((event: FirebaseEvent) => event.isActive !== false)
-    .filter((event: FirebaseEvent) => {
-      if (!event.startDate) {
-        return false;
-      }
-
-      const eventDate = event.startTime
-        ? new Date(`${event.startDate}T${event.startTime}`)
-        : new Date(`${event.startDate}T00:00`);
-
-      return (
-        !Number.isNaN(eventDate.getTime()) &&
-        eventDate >= now &&
-        eventDate <= cutoff
-      );
-    })
-    .filter((event: FirebaseEvent) => {
-      return matchesSelectedCity(locationLabel, event.city_name);
-    })
+    .filter((event: FirebaseEvent) =>
+      event.isActive !== false && matchesSelectedCity(locationLabel, event.city_name)
+    )
     .map((event: FirebaseEvent) => ({
       event,
-      matchingTags: (event.tag_ids || []).reduce(
-        (count: number, tagId: string) => {
-          return requestedTagIds.has(canonicalTag(tagId)) ? count + 1 : count;
-        },
-        0
-      ),
+      start: new Date(`${event.startDate}T${event.startTime || '00:00'}`).getTime(),
+      end: event.endDate || event.endTime
+        ? new Date(`${event.endDate || event.startDate}T${event.endTime || '23:59:59.999'}`).getTime()
+        : null,
+      linked: linkedEventIds.has(event.id),
+      matchingTags: [...new Set(event.tag_ids?.map(canonicalTag))]
+        .filter((tagId) => requestedTagIds.has(tagId)).length,
     }))
-    .filter(({ matchingTags }) =>
-      requestedTagIds.size === 0 || matchingTags > 0
+    .filter(({ event, start, end }) =>
+      start <= cutoff.getTime() &&
+      (end !== null && end >= start
+        ? end >= now.getTime()
+        : start >= (event.startTime ? now : startOfToday).getTime())
     )
-    .sort((a, b) => {
-      if (b.matchingTags !== a.matchingTags) {
-        return b.matchingTags - a.matchingTags;
-      }
+    .sort((a, b) =>
+      Number(b.linked) - Number(a.linked) ||
+      b.matchingTags - a.matchingTags ||
+      a.start - b.start
+    );
 
-      const aDate = a.event.startTime
-        ? new Date(`${a.event.startDate}T${a.event.startTime}`)
-        : new Date(`${a.event.startDate}T00:00`);
-      const bDate = b.event.startTime
-        ? new Date(`${b.event.startDate}T${b.event.startTime}`)
-        : new Date(`${b.event.startDate}T00:00`);
-
-      return aDate.getTime() - bDate.getTime();
-    })
+  const related = candidates.filter(({ linked, matchingTags }) => linked || matchingTags > 0);
+  return (related.length ? related : candidates)
     .slice(0, limit)
-    .map((item) => item.event);
+    .map(({ event }) => event);
 };
 
 export const fetchUserFavoritePlaceIds = async (userId?: string) => {
@@ -1217,6 +1210,7 @@ export const saveUserTour = async ({
       visited: boolean;
       visitedAt?: string | null;
       verifiedByGemini?: boolean;
+      verifiedByLocation?: boolean;
       verificationConfidence?: number;
       proofImageUri?: string | null;
       pointsEarned?: number;
@@ -1249,6 +1243,7 @@ export const saveUserTour = async ({
       visited: Boolean(progress?.visited),
       visitedAt: progress?.visitedAt || null,
       verifiedByGemini: progress?.verifiedByGemini,
+      verifiedByLocation: progress?.verifiedByLocation,
       verificationConfidence: Number(progress?.verificationConfidence || 0),
       pointsEarned: Number(progress?.pointsEarned || 0),
       proofImageUri: progress?.proofImageUri || null,
@@ -1269,6 +1264,7 @@ export const saveUserTour = async ({
         visited: Boolean(progress.visited || progress.attended),
         visitedAt: progress.visitedAt || null,
         verifiedByGemini: (progress as any).verifiedByGemini,
+        verifiedByLocation: progress.verifiedByLocation,
         verificationConfidence: Number((progress as any).verificationConfidence || 0),
         pointsEarned: 0,
         proofImageUri: progress.proofImageUri || null,
@@ -1306,6 +1302,7 @@ export const saveUserTour = async ({
             visited: Boolean(progress.visited) || Boolean(item.visited),
             visitedAt: progress.visitedAt || item.visitedAt || null,
             verifiedByGemini: progress.verifiedByGemini ?? item.verifiedByGemini,
+            verifiedByLocation: progress.verifiedByLocation ?? item.verifiedByLocation,
             verificationConfidence: Number(
               progress.verificationConfidence || item.verificationConfidence || 0
             ),
@@ -1322,6 +1319,7 @@ export const saveUserTour = async ({
             visited: Boolean(progress.visited || progress.attended) || Boolean(item.visited),
             visitedAt: progress.visitedAt || item.visitedAt || null,
             verifiedByGemini: progress.verifiedByGemini ?? item.verifiedByGemini,
+            verifiedByLocation: progress.verifiedByLocation ?? item.verifiedByLocation,
             verificationConfidence: Number(
               progress.verificationConfidence || item.verificationConfidence || 0
             ),
@@ -1347,6 +1345,7 @@ export const saveUserTour = async ({
             visited: Boolean(progress.visited) || Boolean(place.visited),
             visitedAt: progress.visitedAt || place.visitedAt || null,
             verifiedByGemini: progress.verifiedByGemini ?? place.verifiedByGemini,
+            verifiedByLocation: progress.verifiedByLocation ?? place.verifiedByLocation,
             verificationConfidence: Number(
               progress.verificationConfidence || place.verificationConfidence || 0
             ),
@@ -1364,6 +1363,7 @@ export const saveUserTour = async ({
             visited: Boolean(progress.visited || progress.attended) || Boolean(event.visited),
             visitedAt: progress.visitedAt || event.visitedAt || null,
             verifiedByGemini: progress.verifiedByGemini ?? event.verifiedByGemini,
+            verifiedByLocation: progress.verifiedByLocation ?? event.verifiedByLocation,
             verificationConfidence: Number(
               progress.verificationConfidence || event.verificationConfidence || 0
             ),

@@ -180,11 +180,7 @@ const TabNavigator: React.FC = () => {
             return;
           }
 
-          const hasUnsavedTourSuggestion =
-            activeNestedRoute?.name === "TourSuggestion" &&
-            activeNestedRoute?.params?.hasUnsavedChanges;
-
-          if (!hasUnsavedTourSuggestion) {
+          if (activeNestedRoute?.name !== "TourSuggestion") {
             return;
           }
 
@@ -198,17 +194,10 @@ const TabNavigator: React.FC = () => {
                 text: "Discard",
                 style: "destructive",
                 onPress: () => {
-                  navigation.dispatch(
-                    CommonActions.navigate({
-                      name: "MyTours",
-                      params: {
-                        screen: "CreateTour",
-                      },
-                    })
-                  );
-
-                  requestAnimationFrame(() => {
-                    navigation.navigate(targetTab.name as never);
+                  navigation.dispatch({
+                    ...CommonActions.setParams({ discardToTab: targetTab.name }),
+                    source: activeNestedRoute.key,
+                    target: currentTab.state?.key,
                   });
                 },
               },
@@ -224,6 +213,7 @@ const TabNavigator: React.FC = () => {
 
         return {
           headerShown: false,
+          popToTopOnBlur: route.name === "MyTours" && focusedNestedRouteName === "CreateTour",
           animation: "shift",
           sceneStyleInterpolator: forOpaqueTabShift,
           transitionSpec: {

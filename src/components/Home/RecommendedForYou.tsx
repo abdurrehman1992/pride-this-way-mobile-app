@@ -25,8 +25,10 @@ type RecommendedProps = {
   title: string;
   description: string;
   rating?: string;
+  distance?: string;
   image?: any;
   fallbackImage?: any;
+  showFavorite?: boolean;
   category?: string;
   originalPlace?: any;
   onPress?: () => void;
@@ -36,9 +38,11 @@ const RecommendedForYou: React.FC<RecommendedProps> = ({
   id,
   title,
   description,
-  rating = "4.7",
+  rating,
+  distance,
   image,
   fallbackImage,
+  showFavorite = true,
   category = "Restaurant",
   onPress,
 }) => {
@@ -125,25 +129,27 @@ const RecommendedForYou: React.FC<RecommendedProps> = ({
               <Text style={styles.pillText}>{normalizedCategory}</Text>
             </View>
 
-            <ActionTouchable onPress={handleFavorite}>
+            {showFavorite && <ActionTouchable onPress={handleFavorite}>
               {favorite ? (
                 <RedHeartIcon width={15} height={12.91} />
               ) : (
                 <WhiteHeart width={15} height={12.91} />
               )}
-            </ActionTouchable>
+            </ActionTouchable>}
           </View>
 
           <View style={styles.bottomContent}>
             <View style={styles.titleWrap}>
               <Text style={styles.title}>{title}</Text>
-              <View style={styles.ratingContainer}>
-                <StarIcon width={15} height={14.32} />
-                <Text style={styles.ratingText}>{rating}</Text>
-              </View>
+              {rating ? (
+                <View style={styles.ratingContainer}>
+                  <StarIcon width={15} height={14.32} />
+                  <Text style={styles.ratingText}>{rating}</Text>
+                </View>
+              ) : null}
             </View>
 
-            <Text style={styles.desc}>{description}</Text>
+            <Text style={styles.desc}>{[distance, description].filter(Boolean).join(" · ")}</Text>
           </View>
         </ImageBackground>
       </View>

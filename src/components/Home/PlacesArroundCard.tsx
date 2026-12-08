@@ -29,6 +29,7 @@ type PlacesAroundCardProps = {
   title?: string;
   description?: string;
   image?: any;
+  fallbackImage?: number;
   rating?: string;
   location?: string;
   time?: string;
@@ -53,6 +54,7 @@ const PlacesArroundCard: React.FC<PlacesAroundCardProps> = ({
   title = "Live Music Night - Jazz Cafe",
   description = "Experience soulful live music tonight",
   image,
+  fallbackImage,
   rating = undefined,
   location = "California, USA",
   time = "Today 7PM",
@@ -77,7 +79,7 @@ const PlacesArroundCard: React.FC<PlacesAroundCardProps> = ({
 
   const resolvedImage =
     imageFailed || !image
-      ? undefined
+      ? fallbackImage
       : typeof image === 'string'
       ? { uri: sanitizeImageUrl(image) || image, cache: 'force-cache' }
       : image;

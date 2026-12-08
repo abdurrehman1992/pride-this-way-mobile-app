@@ -101,7 +101,7 @@ const LocationModal: React.FC<Props> = ({
     onClose,
     onDismiss,
     onNext,
-    title = "Select Your Location",
+    title = "Select Your City Location",
     locations,
     searchValue,
     onSearchChange,
@@ -435,7 +435,7 @@ const LocationModal: React.FC<Props> = ({
                                 }
                                 setSelected("");
                             }}
-                            placeholder="Search location..."
+                            placeholder="Search your city location"
                         />
                         {!!search && (
                             <ActionTouchable
@@ -470,7 +470,7 @@ const LocationModal: React.FC<Props> = ({
                         )}
 
                         <Text style={styles.secondaryText}>
-                            Use My Current Location
+                            Use My Current City Location
                         </Text>
                     </ActionTouchable>
 

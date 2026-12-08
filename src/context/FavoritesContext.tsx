@@ -1,3 +1,4 @@
+import { recordInboxNotification } from '../services/notificationInbox';
 import React, {
   createContext,
   useCallback,
@@ -271,6 +272,11 @@ export const FavoritesProvider = ({ children }: any) => {
           .collection(USERS_COLLECTION)
           .doc(userId)
           .set(payload, { merge: true });
+        void recordInboxNotification(userId, {
+          id: `favorite:${bucket}:${item.id}`,
+          title: 'Added to Favorites',
+          body: item.title?.trim() || 'You saved a new favorite.',
+        });
         console.log('[Favorites] user payload written');
       } catch (error) {
         console.warn('[Favorites] failed writing user payload', error);

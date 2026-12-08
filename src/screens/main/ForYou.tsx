@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Keyboard,
   KeyboardAvoidingView,
   Platform,
   StyleSheet,
@@ -15,43 +14,30 @@ import TopHeader from '../../components/Home/TopHeader';
 import LocationModal from '../../components/modals/LocationModal';
 import PreferenceModal from '../../components/modals/PreferenceModal';
 import ForYouContent from '../../components/Home/ForYouContent';
-import { fetchTourTags, FirebaseTag } from '../../services/myTourService';
+import { fetchTourTags } from '../../services/myTourService';
 
 const ForYou = () => {
   const [isPreferencesSet, setIsPreferencesSet] = useState(false);
   const [selectedPrefs, setSelectedPrefs] = useState<string[]>([]);
   const [selectedLocation, setSelectedLocation] = useState<string>('');
-  const [flexToggle, setFlexToggle] = useState(false);
-  const [tagOptions, setTagOptions] = useState<string[]>([]);
+  const [preferenceOptions, setPreferenceOptions] = useState<string[]>([]);
+  const [loadingPreferences, setLoadingPreferences] = useState(true);
   const [modals, setModals] = useState({
     location: false,
     preference: false,
   });
 
   useEffect(() => {
+    let mounted = true;
     fetchTourTags()
-      .then((tags: FirebaseTag[]) => {
-        const names = tags.map((t) => t.name).filter(Boolean);
-        if (names.length > 0) setTagOptions(names);
+      .then(tags => {
+        if (mounted) setPreferenceOptions([...new Set(tags.map(tag => tag.name.trim()).filter(Boolean))]);
       })
-      .catch((err) => {
-        console.warn('[ForYou] failed to fetch tags:', err);
+      .catch(error => console.warn('[ForYou] Could not load preferences', error))
+      .finally(() => {
+        if (mounted) setLoadingPreferences(false);
       });
-  }, []);
-
-  useEffect(() => {
-    const keyboardShowListener = Keyboard.addListener('keyboardDidShow', () => {
-      setFlexToggle(false);
-    });
-
-    const keyboardHideListener = Keyboard.addListener('keyboardDidHide', () => {
-      setFlexToggle(true);
-    });
-
-    return () => {
-      keyboardShowListener.remove();
-      keyboardHideListener.remove();
-    };
+    return () => { mounted = false; };
   }, []);
 
   const openModal = (key: keyof typeof modals) =>
@@ -101,12 +87,7 @@ const ForYou = () => {
     <KeyboardAvoidingView
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       keyboardVerticalOffset={0}
-      style={
-        flexToggle
-          ? [styles.container, styles.containerGrow]
-          : [styles.container, styles.containerFlex]
-      }
-      enabled={!flexToggle}
+      style={styles.container}
     >
       <TopHeader title="Recommendations" />
 
@@ -114,6 +95,7 @@ const ForYou = () => {
         <ForYouContent
           location={selectedLocation}
           prefs={selectedPrefs}
+          preferenceOptions={preferenceOptions}
           onReset={() => {
             // Reset parent state and return to initial empty screen
             setSelectedLocation('');
@@ -154,6 +136,8 @@ const ForYou = () => {
 
       <PreferenceModal
         visible={modals.preference}
+        preferences={preferenceOptions}
+        loading={loadingPreferences}
         selectedPrefs={selectedPrefs}
         togglePreference={togglePreference}
         clearAll={() => replacePreferences([])}
@@ -162,7 +146,6 @@ const ForYou = () => {
         onSecondary={handleCancel}
         mode="forYou"
         showTwoButtons
-        preferences={tagOptions.length > 0 ? tagOptions : undefined}
       />
     </KeyboardAvoidingView>
   );
@@ -172,13 +155,8 @@ export default ForYou;
 
 const styles = StyleSheet.create({
   container: {
-    backgroundColor: '#F9F9F9',
-  },
-  containerGrow: {
-    flexGrow: 1,
-  },
-  containerFlex: {
     flex: 1,
+    backgroundColor: '#F9F9F9',
   },
   centerContainer: {
     flex: 1,

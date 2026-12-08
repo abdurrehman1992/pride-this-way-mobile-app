@@ -14,7 +14,7 @@ import {
     ActivityIndicator,
     InteractionManager,
 } from 'react-native';
-import { CommonActions, useNavigation, usePreventRemove, useRoute } from '@react-navigation/native';
+import { StackActions, useNavigation, usePreventRemove, useRoute } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { useSelector } from 'react-redux';
 import { CustomAlert } from '../../utils/CustomAlert';
@@ -49,7 +49,6 @@ import { scheduleStopsWithEventTiming } from '../../utils/tourRouteScheduling';
 
 type NavigationProp = NativeStackNavigationProp<MyTourStackParamList, 'TourSuggestion'>;
 const POINTS_PER_LOCATION = 15;
-const TAB_ROUTE_NAMES = new Set(['MyTours', 'Map', 'ForYou', 'Favorites']);
 
 const TourSuggestion: React.FC = () => {
     const navigation = useNavigation<NavigationProp>();
@@ -62,6 +61,7 @@ const TourSuggestion: React.FC = () => {
         cityLabel?: string;
         recommendations?: RecommendedRoute[];
         selectedTagIds?: string[];
+        discardToTab?: MyTourStackParamList['TourSuggestion']['discardToTab'];
         addedPlaceId?: string;
         addedPlaceIds?: string[];
         timestamp?: number;
@@ -217,11 +217,11 @@ const TourSuggestion: React.FC = () => {
                 cityLabel || [primary.route.city_name, primary.route.country].filter(Boolean).join(', ');
             const results = await fetchUpcomingEventSuggestions({
                 locationLabel,
-                tagIds: params?.selectedTagIds || primary.route.tag_ids || [],
+                tagIds: [...(params?.selectedTagIds || []), ...(primary.route.tag_ids || [])],
+                routeEventIds: primary.route.event_ids,
                 limit: 20,
             });
             setSuggestedEvents(results);
-            // REMOVED: setSelectedEventIds([]); which cleared your choices!
         } catch (error) {
             const message =
                 error instanceof Error ? error.message : 'Unable to load event suggestions right now.';
@@ -238,16 +238,6 @@ const TourSuggestion: React.FC = () => {
         });
         return () => task.cancel();
     }, [loadEventSuggestions]);
-
-    const resetToCreateTour = useCallback(() => {
-        bypassGuardRef.current = true;
-        navigation.dispatch(
-            CommonActions.reset({
-                index: 1,
-                routes: [{ name: 'MyTour' }, { name: 'CreateTour' }],
-            })
-        );
-    }, [navigation]);
 
     const showDiscardAlert = useCallback((onDiscard: () => void, onStay?: () => void) => {
         CustomAlert.alert(
@@ -354,10 +344,6 @@ const TourSuggestion: React.FC = () => {
     };
 
     useEffect(() => {
-        navigation.setParams({ hasUnsavedChanges: !saved });
-    }, [navigation, saved]);
-
-    useEffect(() => {
         navigation.setOptions({
             gestureEnabled: saved,
             headerBackButtonMenuEnabled: false,
@@ -387,37 +373,16 @@ const TourSuggestion: React.FC = () => {
         );
     }, [navigation, saved, showDiscardAlert]);
 
-    usePreventRemove(!saved, handlePreventRemove);
+    const discardToTab = params?.discardToTab;
+    usePreventRemove(!saved && !discardToTab, handlePreventRemove);
 
     useEffect(() => {
-        const ancestors = [
-            navigation.getParent(),
-            navigation.getParent()?.getParent(),
-            navigation.getParent()?.getParent()?.getParent(),
-        ].filter((ancestor): ancestor is NonNullable<typeof ancestor> => Boolean(ancestor));
-        if (ancestors.length === 0) return;
+        if (!discardToTab) return;
 
-        const unsubscribers = ancestors.map((ancestor) =>
-            ancestor.addListener('tabPress' as any, (event: any) => {
-                if (saved || bypassGuardRef.current) return;
-                const state = ancestor.getState();
-                const targetRoute = state.routes.find((item) => item.key === event.target);
-                const isTabNavigator = state.routes.some((item) => TAB_ROUTE_NAMES.has(item.name));
-                if (!isTabNavigator || !targetRoute || targetRoute.name === 'MyTours') return;
-
-                event.preventDefault();
-                showDiscardAlert(() => {
-                    resetToCreateTour();
-                    requestAnimationFrame(() => {
-                        ancestor.navigate(targetRoute.name as never);
-                    });
-                });
-            })
-        );
-        return () => {
-            unsubscribers.forEach((unsubscribe) => unsubscribe());
-        };
-    }, [navigation, resetToCreateTour, saved, showDiscardAlert]);
+        const tabs = navigation.getParent();
+        navigation.dispatch(StackActions.popToTop());
+        tabs?.navigate(discardToTab);
+    }, [discardToTab, navigation]);
 
     const handleSave = async () => {
         if (saveInFlightRef.current) return;

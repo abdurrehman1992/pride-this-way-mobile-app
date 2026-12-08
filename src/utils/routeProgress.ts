@@ -60,6 +60,21 @@ export const projectPointOnPolyline = (
   return { segmentIndex: bestIndex, point: bestPoint };
 };
 
+export const snapLocationToRoad = (
+  location: Coord,
+  road: Coord[],
+  accuracyMeters: number,
+): Coord | null => {
+  if (road.length < 2 || !Number.isFinite(accuracyMeters) || accuracyMeters <= 0) {
+    return null;
+  }
+
+  const { point } = projectPointOnPolyline(location, road);
+  return distanceMetersBetween(location, point) <= Math.min(accuracyMeters, 25)
+    ? point
+    : null;
+};
+
 export const splitPolylineAt = (
   polyline: Coord[],
   projection: Projection
@@ -100,5 +115,39 @@ export const buildLiveRoadGeometry = (
     access: distanceMetersBetween(location, projection.point) >= minimumAccessMeters
       ? [[location, projection.point]]
       : [],
+  };
+};
+
+export const VISIT_RADIUS_METERS = 100;
+
+type VisitBoundary = { inside: boolean; lastFixAt: number; outsideFixes: number };
+
+export const updateVisitBoundary = (
+  previous: VisitBoundary,
+  distance: number,
+  accuracy: number,
+  timestamp: number,
+  scanning: boolean,
+): { state: VisitBoundary; exited: boolean } => {
+  if (scanning) return { state: { ...previous, outsideFixes: 0 }, exited: false };
+  if (timestamp <= previous.lastFixAt || !Number.isFinite(accuracy) || accuracy <= 0 ||
+    accuracy > 50) return { state: previous, exited: false };
+
+  if (distance <= VISIT_RADIUS_METERS) {
+    return { state: { inside: true, lastFixAt: timestamp, outsideFixes: 0 }, exited: false };
+  }
+
+  // Two fresh fixes outside the boundary suppress isolated GPS jumps.
+  const outsideFixes = previous.inside
+    ? previous.outsideFixes + 1
+    : 0;
+  const exited = outsideFixes >= 2;
+  return {
+    state: {
+      inside: previous.inside && !exited,
+      lastFixAt: timestamp,
+      outsideFixes: exited ? 0 : outsideFixes,
+    },
+    exited,
   };
 };

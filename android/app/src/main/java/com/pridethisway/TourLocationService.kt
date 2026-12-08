@@ -14,6 +14,8 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -24,6 +26,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 class TourLocationService : Service() {
 
@@ -327,8 +330,14 @@ class TourLocationService : Service() {
 
   private fun updateTourNotification(appVisible: Boolean) {
     // Same id as the foreground notification: replaced, never a second one.
+    val notification = buildTourNotification(appVisible)
     getSystemService(NotificationManager::class.java)
-      .notify(NOTIFICATION_ID, buildTourNotification(appVisible))
+      .notify(NOTIFICATION_ID, notification)
+    if (!appVisible) {
+      recordInboxAlert(this, TourTrackingUploader.currentUserId(this),
+        notification.extras.getCharSequence(Notification.EXTRA_TITLE).toString(),
+        notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+    }
   }
 
   override fun onDestroy() {
@@ -345,6 +354,7 @@ class TourLocationService : Service() {
     // let an app block or confirm that swipe, so the user was warned when the
     // app left the screen (onAppVisibilityChanged) and is told now. The tour
     // itself stays active and tracking resumes when the app is reopened.
+    val userId = TourTrackingUploader.currentUserId(this)
     TourTrackingUploader.stopSession(this, "app_closed")
     stopTracking()
     handler.removeCallbacks(showLeftAppWarning)
@@ -353,6 +363,7 @@ class TourLocationService : Service() {
       "Location tracking stopped",
       "You closed Pride This Way, so your tour location is no longer tracked. Open the app to continue your tour.",
       STOPPED_ALERT_NOTIFICATION_ID,
+      userId,
     )
     stopForeground(STOP_FOREGROUND_REMOVE)
     stopSelf()
@@ -376,6 +387,7 @@ class TourLocationService : Service() {
     private const val ALERT_CHANNEL_ID = "tour_tracking_alerts"
     private const val STOPPED_ALERT_NOTIFICATION_ID = 4202
     private const val ARRIVAL_NOTIFICATION_ID = 4203
+    private const val MISSED_STOP_NOTIFICATION_ID = 4204
     private const val ALERT_GROUP_KEY = "com.pridethisway.TOUR_TRACKING_ALERT"
     private const val LEFT_APP_WARNING_DELAY_MS = 700L
     private const val ARRIVAL_FIX_MAX_AGE_MS = 15_000L
@@ -396,11 +408,50 @@ class TourLocationService : Service() {
         )
       }
 
+    fun showMissedStopAlert(context: Context, title: String, message: String): Boolean {
+      val played = try {
+        val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 90)
+        val started = tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 500)
+        Handler(Looper.getMainLooper()).postDelayed({ tone.release() }, 600)
+        started
+      } catch (error: RuntimeException) {
+        Log.w("TourLocationService", "Unable to play missed stop sound", error)
+        false
+      }
+      return showTourAlert(context, title, message, MISSED_STOP_NOTIFICATION_ID, silent = played) || played
+    }
+
+    fun readInboxAlerts(context: Context, userId: String): String =
+      context.getSharedPreferences("tour_notification_inbox", Context.MODE_PRIVATE)
+        .getString(userId, "[]") ?: "[]"
+
+    @Synchronized
+    private fun recordInboxAlert(context: Context, userId: String?, title: String, body: String) {
+      if (userId.isNullOrBlank()) return
+      val previous = try {
+        JSONArray(readInboxAlerts(context, userId))
+      } catch (_: Exception) {
+        JSONArray()
+      }
+      val entries = JSONArray().put(JSONObject()
+        .put("id", "native:${UUID.randomUUID()}")
+        .put("title", title)
+        .put("body", body)
+        .put("createdAt", System.currentTimeMillis()))
+      for (index in 0 until minOf(previous.length(), 59)) {
+        entries.put(previous.get(index))
+      }
+      context.getSharedPreferences("tour_notification_inbox", Context.MODE_PRIVATE)
+        .edit().putString(userId, entries.toString()).apply()
+    }
+
     private fun showTourAlert(
       context: Context,
       title: String,
       text: String,
       notificationId: Int,
+      inboxUserId: String? = null,
+      silent: Boolean = false,
     ): Boolean {
       if (Build.VERSION.SDK_INT >= 33 &&
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -417,7 +468,9 @@ class TourLocationService : Service() {
         Notification.Builder(context, ALERT_CHANNEL_ID)
       } else {
         @Suppress("DEPRECATION")
-        Notification.Builder(context).setPriority(Notification.PRIORITY_HIGH)
+        Notification.Builder(context)
+          .setPriority(Notification.PRIORITY_HIGH)
+          .setDefaults(Notification.DEFAULT_SOUND)
       }
       val notification = builder
         .setContentTitle(title)
@@ -425,11 +478,22 @@ class TourLocationService : Service() {
         .setStyle(Notification.BigTextStyle().bigText(text))
         .setSmallIcon(android.R.drawable.ic_menu_mylocation)
         .setAutoCancel(true)
+        // A separate group keeps the banner visible without replaying the exit tone.
+        .apply {
+          if (silent && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            setGroup("tour_missed_stop")
+            setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+          } else if (silent) {
+            @Suppress("DEPRECATION")
+            setDefaults(0)
+          }
+        }
         // Keep the arrival alert separate from the quiet ongoing tour notification.
-        .setGroup(ALERT_GROUP_KEY)
+        .apply { if (!silent) setGroup(ALERT_GROUP_KEY) }
         .apply { launchAppIntent(context)?.let(::setContentIntent) }
         .build()
       manager.notify(notificationId, notification)
+      recordInboxAlert(context, inboxUserId, title, text)
       return true
     }
 
@@ -465,6 +529,7 @@ class TourLocationService : Service() {
           "You can verify your visit",
           "$title is within 100 meters. You can scan and verify it now.",
           ARRIVAL_NOTIFICATION_ID,
+          TourTrackingUploader.currentUserId(context),
         )) return false
 
       preferences.edit().putBoolean("notificationDestinationEntered", true).apply()

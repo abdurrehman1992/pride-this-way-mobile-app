@@ -76,3 +76,76 @@ export const bearingAlongPolyline = (
 
   return bearingBetween(start, polyline[polyline.length - 1]);
 };
+
+type OffRouteEvidence = {
+  routeKey: string;
+  count: number;
+  lastFixAt: number;
+  locationKey: string;
+};
+
+export const trackOffRouteEvidence = (
+  previous: OffRouteEvidence | null,
+  routeKey: string,
+  position: Coord | null,
+  now: number,
+): OffRouteEvidence | null => {
+  if (!position) return null;
+
+  const locationKey = position.map(value => value.toFixed(6)).join(',');
+  if (previous?.routeKey === routeKey && now - previous.lastFixAt <= 8000) {
+    // A repeated render or a burst of fixes is not a second observation.
+    if (previous.locationKey === locationKey || now - previous.lastFixAt < 750) {
+      return previous;
+    }
+    return { routeKey, count: previous.count + 1, lastFixAt: now, locationKey };
+  }
+
+  return { routeKey, count: 1, lastFixAt: now, locationKey };
+};
+
+export const isCrossingRoad = (
+  position: Coord,
+  road: Coord[],
+  course: number | null,
+): boolean => {
+  if (course === null || road.length < 2) return false;
+
+  const projection = projectPointOnPolyline(position, road);
+  // Close to the centreline, match the pin through ordinary turns even when
+  // the phone's course briefly lags behind the vehicle.
+  if (distanceMetersBetween(position, projection.point) < 5) return false;
+  const segmentHeading = bearingBetween(
+    road[projection.segmentIndex],
+    road[projection.segmentIndex + 1],
+  );
+  const aheadHeading = bearingAlongPolyline(position, road, 12);
+  // Compare against both directions for display. Reverse travel is handled
+  // separately by backtracking detection.
+  const crosses = (heading: number | null) => {
+    if (heading === null) return false;
+    const delta = Math.abs(normalizeHeading(course - heading + 180) - 180);
+    return delta >= 55 && delta <= 125;
+  };
+  return crosses(segmentHeading ?? aheadHeading) && crosses(aheadHeading ?? segmentHeading);
+};
+
+export const getNavigationCameraPadding = (
+  height: number,
+  bannerBottom: number,
+  summaryHeight: number,
+  leftInset: number,
+  rightInset: number,
+) => {
+  const top = Math.min(bannerBottom + 10, height * 0.35);
+  const bottom = Math.min(summaryHeight + 12, height * 0.55);
+  const visibleHeight = height - top - bottom;
+  // Mapbox centers in the padded viewport. Extra top padding places the pin
+  // two-thirds down the space between the banner and bottom card.
+  return {
+    paddingTop: Math.round(top + visibleHeight / 3),
+    paddingBottom: Math.round(bottom),
+    paddingLeft: Math.round(leftInset + 16),
+    paddingRight: Math.round(rightInset + 16),
+  };
+};

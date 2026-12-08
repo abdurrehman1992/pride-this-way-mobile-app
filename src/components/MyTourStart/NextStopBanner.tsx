@@ -1,5 +1,5 @@
 import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { type LayoutChangeEvent, StyleSheet, Text, View } from 'react-native';
 
 import { COLORS } from '../../constants/colors';
 import { FONT_FAMILY } from '../../constants/fonts';
@@ -12,19 +12,23 @@ const formatDistance = (meters: number) => {
 type Props = {
   stopName: string;
   distanceMeters: number;
+  compact?: boolean;
+  onLayout?: (event: LayoutChangeEvent) => void;
 };
 
-const NextStopBanner: React.FC<Props> = ({ stopName, distanceMeters }) => (
-  <View style={styles.wrapper} pointerEvents="none">
-    <View style={styles.card}>
+const NextStopBanner: React.FC<Props> = ({ stopName, distanceMeters, compact, onLayout }) => (
+  <View style={styles.wrapper} pointerEvents="none" onLayout={onLayout}>
+    <View style={[styles.card, compact && styles.compactCard]}>
       <View style={styles.directionBadge}>
         <Text style={styles.directionArrow}>↑</Text>
       </View>
       <View style={styles.copy}>
-        <View style={styles.eyebrowPill}>
-          <View style={styles.eyebrowDot} />
-          <Text style={styles.eyebrow}>TOWARDS DESTINATION</Text>
-        </View>
+        {!compact && (
+          <View style={styles.eyebrowPill}>
+            <View style={styles.eyebrowDot} />
+            <Text style={styles.eyebrow}>TOWARDS DESTINATION</Text>
+          </View>
+        )}
         <Text numberOfLines={2} style={styles.destination}>
           {stopName}
         </Text>
@@ -60,6 +64,7 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 7 },
     elevation: 10,
   },
+  compactCard: { minHeight: 62, paddingVertical: 4 },
   directionBadge: {
     width: 54,
     height: 54,

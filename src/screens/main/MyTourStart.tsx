@@ -1,3 +1,4 @@
+import { recordInboxNotification } from '../../services/notificationInbox';
 import ActionTouchable from "../../components/common/ActionTouchable";
 import React, { useEffect, useMemo, useState, useRef, useCallback } from 'react';
 import {
@@ -7,7 +8,7 @@ import {
   Text,
   StyleSheet,
   ActivityIndicator,
-  Dimensions,
+  useWindowDimensions,
   ImageBackground,
   Platform,
   InteractionManager,
@@ -21,11 +22,13 @@ import Mapbox, {
 import Geolocation from '@react-native-community/geolocation';
 import Config from 'react-native-config';
 import axios from 'axios';
+import Svg, { Path } from 'react-native-svg';
 import type { FeatureCollection, LineString, Point } from 'geojson';
 import {
   useRoute,
   useNavigation,
   useFocusEffect,
+  useIsFocused,
   usePreventRemove,
 } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -43,8 +46,6 @@ import {
   GrayMapIcon,
   WhiteHeart,
   WhiteFork,
-  PrideEvent,
-  PodcastEvent,
 } from '../../constants/icons';
 import { isPodcastEvent } from '../../utils/eventHelpers';
 import { COLORS } from '../../constants/colors';
@@ -70,18 +71,23 @@ import {
   sortPlacesByIdOrder,
   removeTourPlaceFromUserAndRecord,
 } from '../../services/myTourService';
-import { scheduleStopsWithEventTiming } from '../../utils/tourRouteScheduling';
 import {
   distanceMetersBetween,
   buildLiveRoadGeometry,
   projectPointOnPolyline,
   splitPolylineAt,
+  snapLocationToRoad,
+  updateVisitBoundary,
+  VISIT_RADIUS_METERS,
   type Coord,
 } from '../../utils/routeProgress';
 import {
   bearingAlongPolyline,
   bearingBetween,
   smoothHeading,
+  trackOffRouteEvidence,
+  isCrossingRoad,
+  getNavigationCameraPadding,
 } from '../../utils/navigationHeading';
 import { checkInternetConnection, useInternetConnectivity } from '../../utils/networkStatus';
 import { requestLocationPermission } from '../../utils/location';
@@ -93,6 +99,7 @@ import {
   clearTourNotificationDestination,
   setTourNotificationDestination,
   showDestinationReadyNotification,
+  showMissedStopNotification,
   startNativeTourLocation,
   stopNativeTourLocation,
   subscribeToNativeTourLocation,
@@ -156,28 +163,53 @@ type RouteSegmentResult = {
 };
 
 const routeLineLayerStyle: LineLayerStyle = {
-  lineColor: COLORS.LOGOUT_TEXT,
+  lineColor: '#2563EB',
   lineWidth: 4,
   lineOpacity: 0.95,
-  lineDasharray: [1.4, 1.6],
   lineCap: 'round',
   lineJoin: 'round',
 };
 
-const futureRouteLineLayerStyle: LineLayerStyle = {
+const pendingRouteLineLayerStyle: LineLayerStyle = {
   ...routeLineLayerStyle,
-  // Keep later legs visible without making them look like a duplicate of the
-  // active red navigation leg at the current destination.
-  lineColor: '#F3A0A0',
-  lineOpacity: 0.75,
+  lineWidth: 2,
+  lineGapWidth: 4,
 };
 
-const completedRouteLineLayerStyle: LineLayerStyle = {
-  lineColor: '#9AA3AF',
-  lineWidth: 4,
-  lineOpacity: 0.95,
-  lineCap: 'round',
-  lineJoin: 'round',
+const activeRouteOutlineStyle: LineLayerStyle = {
+  ...pendingRouteLineLayerStyle,
+  lineWidth: 3,
+  lineGapWidth: 5,
+  lineOpacity: 1,
+};
+
+const laterRouteOutlineStyle: LineLayerStyle = {
+  ...pendingRouteLineLayerStyle,
+  lineOpacity: 0.35,
+};
+
+const completedRouteCasingStyle: LineLayerStyle = {
+  ...routeLineLayerStyle,
+  lineColor: '#173A9E',
+  lineWidth: 11,
+  lineOpacity: 1,
+};
+
+const completedRouteFillStyle: LineLayerStyle = {
+  ...routeLineLayerStyle,
+  lineWidth: 8,
+  lineOpacity: 1,
+};
+
+const approximateRouteLineLayerStyle: LineLayerStyle = {
+  ...routeLineLayerStyle,
+  lineColor: '#94A3B8',
+  lineDasharray: [1.4, 1.6],
+};
+
+const laterApproximateRouteStyle: LineLayerStyle = {
+  ...approximateRouteLineLayerStyle,
+  lineOpacity: 0.35,
 };
 
 const accessConnectorDotLayerStyle: CircleLayerStyle = {
@@ -228,19 +260,14 @@ const visitedStopNameLabelStyle: SymbolLayerStyle = {
 };
 
 // Keep the visit radius in one place so it can be tuned later.
-const VISIT_DISTANCE_THRESHOLD_METERS = 100;
+const VISIT_DISTANCE_THRESHOLD_METERS = VISIT_RADIUS_METERS;
 // The visual progress is updated locally for every GPS fix. A network
 // reroute is only needed when the user has genuinely left the current road
 // geometry; using the reported accuracy avoids reroute storms from noisy GPS.
-const MIN_OFF_ROUTE_REROUTE_DISTANCE_METERS = 5;
-const MAX_OFF_ROUTE_REROUTE_DISTANCE_METERS = 15;
-// A location this far from the active road is not normal GPS jitter. It must
-// reroute on the first accepted fix, including when the user has stopped.
-const DEFINITE_OFF_ROUTE_REROUTE_METERS = 12;
-const OFF_ROUTE_REROUTE_CONFIRMATION_COUNT = 1;
-const PRECISE_REROUTE_ACCURACY_METERS = 15;
-const BACKTRACK_REROUTE_DISTANCE_METERS = 7;
-const WRONG_DIRECTION_REROUTE_DEGREES = 25;
+const MIN_OFF_ROUTE_REROUTE_DISTANCE_METERS = 15;
+const OFF_ROUTE_REROUTE_CONFIRMATION_COUNT = 2;
+const BACKTRACK_REROUTE_DISTANCE_METERS = 25;
+const WRONG_DIRECTION_REROUTE_DEGREES = 110;
 const MIN_PERSISTED_TRAVELLED_METERS = 3;
 const INTRACITY_ROUTE_DISTANCE_METERS = 50_000;
 const LIVE_ROUTE_REOPTIMIZE_DISTANCE_METERS = 35;
@@ -325,7 +352,6 @@ const isMissingTourDocumentError = (error: unknown): boolean => {
 const MAX_ACCEPTED_GPS_ACCURACY_METERS = 100;
 // A stop is complete only when both the visual proof and the live GPS check pass.
 const ALLOW_ANY_IMAGE_FOR_TESTING = false;
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const NAVIGATION_CAMERA_PITCH = 42;
 const NAVIGATION_FOLLOW_ZOOM = 17.2;
 const NAVIGATION_SUMMARY_HEIGHT = 176;
@@ -372,7 +398,9 @@ const getCurrentPositionAsync = async (timeout = 5000, maxAccuracyMeters?: numbe
           return;
         }
         if (maxAccuracyMeters !== undefined &&
-          (!Number.isFinite(pos.coords.accuracy) || pos.coords.accuracy > maxAccuracyMeters)) {
+          (!Number.isFinite(pos.coords.accuracy) || pos.coords.accuracy <= 0 ||
+            pos.coords.accuracy > maxAccuracyMeters || !Number.isFinite(pos.timestamp) ||
+            pos.timestamp <= 0 || pos.timestamp > Date.now() + 5_000)) {
           reject(new Error('GPS position is not accurate enough for verification'));
           return;
         }
@@ -384,6 +412,9 @@ const getCurrentPositionAsync = async (timeout = 5000, maxAccuracyMeters?: numbe
   });
 
 type VerificationFailure = { verified: false; reason: string; retryable?: boolean };
+
+const isVerifiedVisit = (progress?: { verifiedByGemini?: boolean; verifiedByLocation?: boolean }) =>
+  progress?.verifiedByGemini === true || progress?.verifiedByLocation === true;
 
 const getVerificationFailureMessage = (
   placeName: string,
@@ -528,80 +559,68 @@ const orderStopsByNearest = (
   return ordered;
 };
 
-const EventMarkerIcon = ({
-  event,
-  size = 28,
-}: {
-  event: FirebaseEvent;
-  size?: number;
-}) =>
-  isPodcastEvent(event) ? (
-    <PodcastEvent width={size} height={size} />
-  ) : (
-    <PrideEvent width={size} height={size} />
-  );
+const EVENT_MARKER_COLOR = '#E76B18';
 
-const eventMarkerColors = (event: FirebaseEvent) =>
-  isPodcastEvent(event)
-    ? { backgroundColor: '#1B84FF', shadowColor: '#0B5ED7' }
-    : { backgroundColor: '#7C3AED', shadowColor: '#5B21B6' };
+const EventMarkerIcon = ({ event }: { event: FirebaseEvent }) => (
+  <Svg width={23} height={23} viewBox="0 0 24 24">
+    <Path
+      d={isPodcastEvent(event)
+        ? 'M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0z M5 11a7 7 0 0 0 14 0 M12 18v4 M8 22h8'
+        : 'M4 5h16v15H4z M8 3v4 M16 3v4 M4 9h16 M8 13h2 M14 13h2 M8 16h2'}
+      fill="none"
+      stroke="#FFFFFF"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </Svg>
+);
 
-const PulsingPin = () => {
-  const scale = useRef(new Animated.Value(0)).current;
-  const opacity = useRef(new Animated.Value(0)).current;
+const MarkerPulse = ({ color, centered = false }: { color: string; centered?: boolean }) => {
+  const progress = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
     const loop = Animated.loop(
-      Animated.parallel([
-        Animated.sequence([
-          Animated.timing(scale, {
-            toValue: 1,
-            duration: 1200,
-            useNativeDriver: true,
-          }),
-          Animated.timing(scale, {
-            toValue: 0,
-            duration: 0,
-            useNativeDriver: true,
-          }),
-        ]),
-        Animated.sequence([
-          Animated.timing(opacity, {
-            toValue: 0.55,
-            duration: 0,
-            useNativeDriver: true,
-          }),
-          Animated.timing(opacity, {
-            toValue: 0,
-            duration: 1200,
-            useNativeDriver: true,
-          }),
-        ]),
-      ])
+      Animated.timing(progress, {
+        toValue: 1,
+        duration: 1400,
+        useNativeDriver: true,
+        isInteraction: false,
+      }),
     );
     loop.start();
     return () => loop.stop();
-  }, [opacity, scale]);
-
-  const haloScale = scale.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0.6, 2.2],
-  });
+  }, [progress]);
 
   return (
-    <View style={pulseStyles.wrapper} pointerEvents="none">
-      <Animated.View
-        style={[
-          pulseStyles.halo,
-          { opacity, transform: [{ scale: haloScale }] },
-        ]}
-      />
-      <View style={pulseStyles.iconLayer}>
-        <BlueMapIcon width={35} height={46} />
-      </View>
-    </View>
+    <Animated.View
+      pointerEvents="none"
+      style={[
+        pulseStyles.halo,
+        centered ? pulseStyles.centeredHalo : pulseStyles.pinHalo,
+        {
+          backgroundColor: color,
+          opacity: progress.interpolate({ inputRange: [0, 1], outputRange: [0.5, 0] }),
+          transform: [{
+            scale: progress.interpolate({
+              inputRange: [0, 1],
+              outputRange: centered ? [1.35, 2.45] : [0.6, 2.2],
+            }),
+          }],
+        },
+      ]}
+    />
   );
 };
+
+const PulsingPin = () => (
+  <View style={pulseStyles.wrapper} pointerEvents="none">
+    <MarkerPulse color="#E11D48" />
+    <View style={pulseStyles.iconLayer}>
+      <BlueMapIcon width={35} height={46} />
+    </View>
+  </View>
+);
 
 const pulseStyles = StyleSheet.create({
   wrapper: {
@@ -612,11 +631,16 @@ const pulseStyles = StyleSheet.create({
   },
   halo: {
     position: 'absolute',
-    bottom: 0,
     width: 28,
     height: 28,
     borderRadius: 14,
-    backgroundColor: '#E11D48',
+  },
+  centeredHalo: {
+    top: '50%',
+    marginTop: -14,
+  },
+  pinHalo: {
+    bottom: 0,
   },
   iconLayer: {
     width: 35,
@@ -652,14 +676,12 @@ const MyTourStart = () => {
   const route = useRoute<any>();
   const navigation = useNavigation<any>();
   const safeAreaInsets = useSafeAreaInsets();
-  const navigationCameraPadding = useMemo(() => ({
-    // TopHeader sits outside the map. Only the destination banner overlays
-    // its top edge, while the tour summary card overlays the bottom edge.
-    paddingTop: NAVIGATION_BANNER_SAFE_HEIGHT + 18,
-    paddingRight: 26,
-    paddingBottom: NAVIGATION_SUMMARY_HEIGHT + safeAreaInsets.bottom + 24,
-    paddingLeft: 26,
-  }), [safeAreaInsets.bottom]);
+  const isFocused = useIsFocused();
+  const window = useWindowDimensions();
+  const [mapSize, setMapSize] = useState({ width: 0, height: 0 });
+  const [bannerBottom, setBannerBottom] = useState(0);
+  const [summaryHeight, setSummaryHeight] = useState(0);
+  const compactNavigation = (mapSize.height || window.height) < 430;
   const { addToFavorites, removeFromFavorites, isFavorite } = useFavorites();
   const cameraRef = useRef<Mapbox.Camera>(null);
   const mapRef = useRef<Mapbox.MapView>(null);
@@ -714,6 +736,9 @@ const MyTourStart = () => {
   const [completedRoadSegments, setCompletedRoadSegments] = useState<[number, number][][]>([]);
   const [completedAirSegments, setCompletedAirSegments] = useState<[number, number][][]>([]);
   const [completedAccessSegments, setCompletedAccessSegments] = useState<Coord[][]>([]);
+  const [completedViewOrigin, setCompletedViewOrigin] = useState<Coord | null | undefined>();
+  const [completedRouteStatus, setCompletedRouteStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [completedRouteRetry, setCompletedRouteRetry] = useState(0);
   // Live-leg progress is separate from completed-stop history. Changing the
   // next stop must never erase road already travelled in this active tour.
   const [travelledRoadSegments, setTravelledRoadSegments] = useState<[number, number][][]>([]);
@@ -728,9 +753,6 @@ const MyTourStart = () => {
   // live marker as the user moves or when the route is recalculated.
   const [tourOriginAccessSegment, setTourOriginAccessSegment] = useState<Coord[] | null>(null);
   const [tourStartRoadSegment, setTourStartRoadSegment] = useState<Coord[]>([]);
-  const [completedApproachRoadSegments, setCompletedApproachRoadSegments] = useState<[number, number][][]>([]);
-  const [completedApproachAirSegments, setCompletedApproachAirSegments] = useState<[number, number][][]>([]);
-  const [completedApproachAccessSegments, setCompletedApproachAccessSegments] = useState<Coord[][]>([]);
   const [tourStops, setTourStops] = useState<TourStop[]>([]);
   const [tourId, setTourId] = useState<string | null>(route.params?.tourId || null);
   const tourIdRef = useRef<string | null>(route.params?.tourId || null);
@@ -804,7 +826,7 @@ const MyTourStart = () => {
     destinationCoordinate: [number, number];
     checkedAt: number;
   } | null>(null);
-  const pendingStationaryJumpRef = useRef<{
+  const pendingLocationJumpRef = useRef<{
     coordinate: [number, number];
     timestamp: number;
   } | null>(null);
@@ -854,9 +876,16 @@ const MyTourStart = () => {
     return () => clearInterval(smoothingTimer);
   }, []);
 
+  const movementCourseOriginRef = useRef<[number, number] | null>(null);
+  const trustedMovementHeadingRef = useRef<{
+    heading: number;
+    coordinate: [number, number];
+    timestamp: number;
+  } | null>(null);
+
   const applyLiveLocationFix = useCallback((
     coordinate: [number, number],
-    options: { accuracy?: number; timestamp?: number; speed?: number } = {},
+    options: { accuracy?: number; timestamp?: number; speed?: number; heading?: number } = {},
   ) => {
     const accuracy = Number.isFinite(options.accuracy) && Number(options.accuracy) > 0
       ? Number(options.accuracy)
@@ -865,14 +894,18 @@ const MyTourStart = () => {
       ? Number(options.timestamp)
       : Date.now();
     const previous = lastAcceptedLocationFixRef.current;
+    let recoveredFromJump = false;
 
     if (previous) {
       // Native foreground service and JS watcher can deliver the same GPS
       // result out of order. Never let an older fix pull the marker backwards.
-      if (timestamp + 250 < previous.timestamp) return false;
+      if (timestamp <= previous.timestamp) return false;
 
       const elapsedMs = Math.max(1, timestamp - previous.timestamp);
       const movementMeters = distanceMetersBetween(previous.coordinate, coordinate);
+      if (elapsedMs < 5_000 && accuracy > 35 && accuracy > previous.accuracy * 2) {
+        return false;
+      }
       const jitterRadius = Math.max(
         5,
         Math.min(18, Math.max(previous.accuracy, accuracy) * 0.7),
@@ -897,51 +930,31 @@ const MyTourStart = () => {
         !reportsReliableMovement
       ) return false;
 
-      // A stationary GPS report occasionally jumps to a nearby house/road.
-      // It must not move the marker or cause an off-route replacement.
-      if (
-        reportsStationary &&
-        movementMeters > Math.max(MAX_STATIONARY_GPS_JUMP_METERS, jitterRadius * 2)
-      ) {
-        // At a signal Android may report a one-off point tens of metres away
-        // even though its speed is zero. Require a second nearby fix before
-        // moving the displayed marker. A person who genuinely starts moving
-        // only waits for the next one-second fix; a random GPS bounce is
-        // discarded completely.
-        const pending = pendingStationaryJumpRef.current;
-        const confirmsPending = pending &&
-          timestamp - pending.timestamp <= 15_000 &&
-          distanceMetersBetween(pending.coordinate, coordinate) <= Math.max(18, accuracy * 1.5);
-        if (!confirmsPending) {
-          pendingStationaryJumpRef.current = { coordinate, timestamp };
-          return false;
-        }
-      }
-
-      // Protect against a low-quality, rapid outlier when native and JS
-      // providers disagree. Genuine driving fixes arrive consistently and
-      // will be accepted by the next sample.
-      if (
-        !reportsStationary &&
-        elapsedMs < 3_000 &&
-        movementMeters > Math.max(45, accuracy * 2.5)
-      ) {
-        return false;
-      }
-
-      // Reject a fix that would require an implausible jump for the reported
-      // speed. This catches the occasional one-sample "ahead of the car"
-      // position without slowing valid motorway movement or real turns.
+      // Confirm an implausible displacement on a second independent fix.
+      // This rejects spikes while letting the marker recover quickly when
+      // good GPS returns after a turn or a temporary loss of reception.
       const plausibleSpeed = Number.isFinite(speed) && speed >= 0
         ? Math.max(8, speed * 2.2)
         : 35;
       const plausibleDistance = plausibleSpeed * elapsedSeconds + Math.max(12, accuracy * 1.5);
-      if (elapsedMs < 10_000 && movementMeters > plausibleDistance) {
-        return false;
+      const looksLikeJump = reportsStationary
+        ? movementMeters > Math.max(MAX_STATIONARY_GPS_JUMP_METERS, jitterRadius * 2)
+        : elapsedMs < 10_000 && movementMeters > plausibleDistance;
+      if (looksLikeJump) {
+        const pending = pendingLocationJumpRef.current;
+        const gapMs = pending ? timestamp - pending.timestamp : 0;
+        const confirmsPending = pending && accuracy <= 35 && gapMs >= 500 && gapMs <= 8_000 &&
+          distanceMetersBetween(pending.coordinate, coordinate) <=
+            Math.max(12, accuracy) + (reportsStationary ? 0 : plausibleSpeed * gapMs / 1000);
+        if (!confirmsPending) {
+          if (!pending || gapMs >= 500) pendingLocationJumpRef.current = { coordinate, timestamp };
+          return false;
+        }
+        recoveredFromJump = true;
       }
     }
 
-    if (tourStartedRef.current && previous) {
+    if (tourStartedRef.current && previous && !recoveredFromJump) {
       const movementMeters = distanceMetersBetween(previous.coordinate, coordinate);
       if (movementMeters >= 3) {
         setActualTravelledCoordinates((existing) => {
@@ -966,7 +979,34 @@ const MyTourStart = () => {
         ? acceptedSpeed
         : null,
     };
-    pendingStationaryJumpRef.current = null;
+    if (tourStartedRef.current) {
+      const courseOrigin = recoveredFromJump ? null : movementCourseOriginRef.current;
+      const heading = options.heading;
+      const stopped = Number.isFinite(acceptedSpeed) && acceptedSpeed >= 0 && acceptedSpeed < 0.4;
+      const hasGpsCourse = acceptedSpeed >= 0.4 && heading !== undefined && heading > 0 && heading <= 360;
+      const course = hasGpsCourse
+        ? heading
+        : courseOrigin && distanceMetersBetween(courseOrigin, coordinate) >=
+          Math.max(5, Math.min(12, accuracy * 0.7))
+          ? bearingBetween(courseOrigin, coordinate)
+          : null;
+
+      if (stopped || accuracy > 35) {
+        trustedMovementHeadingRef.current = null;
+        movementCourseOriginRef.current = coordinate;
+      } else if (course !== null) {
+        trustedMovementHeadingRef.current = { heading: course, coordinate, timestamp };
+        movementCourseOriginRef.current = coordinate;
+      } else if (!courseOrigin) {
+        trustedMovementHeadingRef.current = null;
+        movementCourseOriginRef.current = coordinate;
+      }
+    } else {
+      trustedMovementHeadingRef.current = null;
+      movementCourseOriginRef.current = null;
+    }
+
+    pendingLocationJumpRef.current = null;
     currentLocationAccuracyRef.current = accuracy;
     currentLocationRef.current = coordinate;
     setCurrentLocation(coordinate);
@@ -994,7 +1034,8 @@ const MyTourStart = () => {
       if (
         Number.isFinite(latitude) &&
         Number.isFinite(longitude) &&
-        (!Number.isFinite(accuracy) || accuracy <= MAX_ACCEPTED_GPS_ACCURACY_METERS)
+        Number.isFinite(accuracy) && accuracy > 0 && accuracy <= MAX_ACCEPTED_GPS_ACCURACY_METERS &&
+        isFreshGpsPosition({ timestamp: status.timestamp })
       ) {
         nativeLocationDisabledRef.current = false;
         locationBlockedOnEntryRef.current = false;
@@ -1134,6 +1175,7 @@ const MyTourStart = () => {
         pointsEarned?: number;
         addedByUser?: boolean;
         verifiedByGemini?: boolean;
+        verifiedByLocation?: boolean;
         verificationConfidence?: number;
       }
     >
@@ -1148,6 +1190,7 @@ const MyTourStart = () => {
         visitedAt?: string | null;
         proofImageUri?: string | null;
         verifiedByGemini?: boolean;
+        verifiedByLocation?: boolean;
         verificationConfidence?: number;
       }
     >
@@ -1201,24 +1244,15 @@ const MyTourStart = () => {
   const locationPausePromiseRef = useRef<Promise<string | null> | null>(null);
 
   const [followMode, setFollowMode] = useState<'follow' | 'free'>('follow');
-  const [zoomLevel, setZoomLevel] = useState(
-    tourStarted ? NAVIGATION_FOLLOW_ZOOM : 12.6,
-  );
+  const [recenterRequest, setRecenterRequest] = useState(0);
+  const [browseHeading, setBrowseHeading] = useState(0);
   // userHeading is the direction of travel (degrees, 0 = north) used by both
   // the navigation camera and the on-map user pin.
   const [userHeading, setUserHeading] = useState<number>(0);
   const [deviceHeading, setDeviceHeading] = useState<number | null>(null);
   const hasNavigationHeadingRef = useRef(false);
-  const previousHeadingLocationRef = useRef<[number, number] | null>(null);
-  const reportedHeadingLocationRef = useRef<[number, number] | null>(null);
-  const movementCourseOriginRef = useRef<[number, number] | null>(null);
-  const trustedMovementHeadingRef = useRef<{
-    heading: number;
-    coordinate: [number, number];
-    timestamp: number;
-  } | null>(null);
 
-  const updateNavigationHeading = useCallback((heading: number, immediate = false) => {
+  const updateNavigationHeading = useCallback((heading: number) => {
     if (!Number.isFinite(heading) || heading < 0 || heading > 360) return;
     const normalizedHeading = ((heading % 360) + 360) % 360;
     setUserHeading((current) => {
@@ -1226,9 +1260,8 @@ const MyTourStart = () => {
         hasNavigationHeadingRef.current = true;
         return normalizedHeading;
       }
-      return immediate
-        ? normalizedHeading
-        : smoothHeading(current, normalizedHeading);
+      return smoothHeading(current, normalizedHeading,
+        headingDifferenceDegrees(current, normalizedHeading) >= 35 ? 0.8 : 0.5);
     });
   }, []);
 
@@ -1273,13 +1306,12 @@ const MyTourStart = () => {
     locationBlockedOnEntryRef.current = false;
     locationUnavailableErrorsRef.current = 0;
     setLocationUnavailable(false);
-    applyLiveLocationFix([longitude, latitude], { accuracy, timestamp, speed });
+    applyLiveLocationFix([longitude, latitude], { accuracy, timestamp, speed, heading });
   }, [applyLiveLocationFix]);
 
   useEffect(() => {
     if (!tourStarted) return;
     setFollowMode('follow');
-    setZoomLevel(NAVIGATION_FOLLOW_ZOOM);
   }, [tourStarted]);
 
   const pendingEditSaveRef = useRef(false);
@@ -1302,7 +1334,7 @@ const MyTourStart = () => {
   } | null>(null);
   const lastRouteRequestAtRef = useRef(0);
   const lastRouteRequestStopsKeyRef = useRef('');
-  const offRouteEvidenceRef = useRef({ count: 0, lastFixAt: 0, locationKey: '' });
+  const offRouteEvidenceRef = useRef<ReturnType<typeof trackOffRouteEvidence>>(null);
   const routeRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const routeRetryAttemptsRef = useRef(0);
   const routeRetryExhaustedStopsKeyRef = useRef('');
@@ -1810,6 +1842,7 @@ const MyTourStart = () => {
                     pointsEarned?: number;
                     addedByUser?: boolean;
                     verifiedByGemini?: boolean;
+                    verifiedByLocation?: boolean;
                     verificationConfidence?: number;
                   }
                 >,
@@ -1822,6 +1855,7 @@ const MyTourStart = () => {
                   pointsEarned: item.pointsEarned,
                   addedByUser: item.addedByUser,
                   verifiedByGemini: item.verifiedByGemini,
+                  verifiedByLocation: item.verifiedByLocation === true,
                   verificationConfidence: item.verificationConfidence,
                 };
                 return acc;
@@ -1835,6 +1869,7 @@ const MyTourStart = () => {
                   pointsEarned?: number;
                   addedByUser?: boolean;
                   verifiedByGemini?: boolean;
+                  verifiedByLocation?: boolean;
                   verificationConfidence?: number;
                 }
               >
@@ -1873,6 +1908,7 @@ const MyTourStart = () => {
           visitedAt?: string | null;
           proofImageUri?: string | null;
           verifiedByGemini?: boolean;
+          verifiedByLocation?: boolean;
           verificationConfidence?: number;
         }> = {};
 
@@ -1885,6 +1921,7 @@ const MyTourStart = () => {
               visitedAt: item.visitedAt || null,
               proofImageUri: item.proofImageUri || null,
               verifiedByGemini: Boolean(item.verifiedByGemini),
+              verifiedByLocation: item.verifiedByLocation === true,
               verificationConfidence: Number(item.verificationConfidence || 0),
             };
           });
@@ -2008,13 +2045,13 @@ const MyTourStart = () => {
     (stop: TourStop) => {
       if (stop.kind === 'event' || stop.event) {
         const progress = eventProgress[stop.id];
-        return Boolean((progress?.attended && progress?.verifiedByGemini) || progress?.expired);
+        return Boolean((progress?.attended && isVerifiedVisit(progress)) || progress?.expired);
       }
       const progress = placeProgress[stop.id];
       // Older tours did not persist verifiedByGemini. A persisted `visited`
       // flag is still authoritative for those tours; newly completed stops
       // continue to write verifiedByGemini=true.
-      return Boolean(progress?.visited && progress?.verifiedByGemini !== false);
+      return Boolean(progress?.visited && (isVerifiedVisit(progress) || progress.verifiedByGemini === undefined));
     },
     [eventProgress, placeProgress]
   );
@@ -2087,13 +2124,6 @@ const MyTourStart = () => {
     pendingEditSaveRef.current = true;
   }, [routeDetails, routePlaceStops.length, savedTourOrder, tourStarted, user?.id]);
 
-  const allTodayEventStops = useMemo(() =>
-    [...activeTodayEventStops, ...expiredTodayEventStops, ...completedTodayEventStops].sort(
-      (a, b) => (a.sortTime || 0) - (b.sortTime || 0)
-    ),
-    [activeTodayEventStops, completedTodayEventStops, expiredTodayEventStops]
-  );
-
   useEffect(() => {
     if (!tourStarted || !routeDetails?.events?.length) {
       return;
@@ -2159,6 +2189,30 @@ const MyTourStart = () => {
     placeProgress,
     tourStops,
   ]);
+
+  const visitedPlaceStops = useMemo(
+    () => visitedStopsInVisitOrder.filter((stop) => stop.kind !== 'event' && !stop.event),
+    [visitedStopsInVisitOrder]
+  );
+
+  const completedStopCoordinates = useMemo(() => {
+    const places = visitedPlaceStops.map(stop => ({
+      coordinate: stop.coordinate,
+      visitedAt: placeProgress[stop.id]?.visitedAt || '',
+    }));
+    const attendedEvents = (routeDetails?.events ?? []).flatMap(event => {
+      const progress = eventProgress[event.id];
+      const longitude = event.coordinates?.longitude;
+      const latitude = event.coordinates?.latitude;
+      if (!progress?.attended || !isVerifiedVisit(progress) ||
+        typeof longitude !== 'number' || typeof latitude !== 'number' ||
+        !Number.isFinite(longitude) || !Number.isFinite(latitude)) return [];
+      return [{ coordinate: [longitude, latitude] as Coord, visitedAt: progress.visitedAt || '' }];
+    });
+    return [...places, ...attendedEvents]
+      .sort((a, b) => a.visitedAt.localeCompare(b.visitedAt))
+      .map(stop => stop.coordinate);
+  }, [eventProgress, placeProgress, routeDetails?.events, visitedPlaceStops]);
 
   // Current GPS is authoritative for choosing the next unvisited stop.
   const orderingAnchor = useMemo<[number, number] | null>(
@@ -2256,7 +2310,7 @@ const MyTourStart = () => {
       return undefined;
     }
 
-    if (movedMeters < LIVE_ROUTE_REOPTIMIZE_DISTANCE_METERS) {
+    if (tourStarted || movedMeters < LIVE_ROUTE_REOPTIMIZE_DISTANCE_METERS) {
       return undefined;
     }
 
@@ -2369,43 +2423,12 @@ const MyTourStart = () => {
     shouldOptimizeFromLiveLocation,
   ]);
 
-  const orderedNavigableStops = useMemo(() => {
-    if (!tourStarted && !isPausedTour) {
-      return mapOptimizedPlaceStops;
-    }
-
-    // With no timed events, pending places follow the latest road-optimized
-    // order from the live GPS position.
-    if (allTodayEventStops.length === 0) {
-      return mapOptimizedPlaceStops.filter((stop) => !isStopComplete(stop));
-    }
-
-    const anchor =
-      currentLocation ||
-      visitedStopsInVisitOrder[visitedStopsInVisitOrder.length - 1]?.coordinate ||
-      tourOrigin ||
-      optimizationAnchor;
-
-    // Timed events retain their schedule priority, but travel calculations
-    // still begin at the live user position.
-    return scheduleStopsWithEventTiming(
-      [...mapOptimizedPlaceStops, ...allTodayEventStops],
-      isStopComplete,
-      anchor,
-      Date.now()
-    );
-  }, [
-    allTodayEventStops,
-    currentLocation,
-    isPausedTour,
-    isStopComplete,
-    mapOptimizedPlaceStops,
-    optimizationAnchor,
-    tourOrigin,
-    tourStarted,
-    visitedStopsInVisitOrder,
-  ]);
-
+  const orderedNavigableStops = useMemo(
+    () => tourStarted || isPausedTour
+      ? mapOptimizedPlaceStops.filter((stop) => !isStopComplete(stop))
+      : mapOptimizedPlaceStops,
+    [isPausedTour, isStopComplete, mapOptimizedPlaceStops, tourStarted]
+  );
 
   const orderedPlaceStops = orderedNavigableStops;
 
@@ -2537,10 +2560,10 @@ const MyTourStart = () => {
         if (placesToSave.length === 0) return;
 
         const nextCurrentStopIndex = placesToSave.findIndex(
-          (place) => !(placeProgress[place.id]?.visited && placeProgress[place.id]?.verifiedByGemini)
+          (place) => !(placeProgress[place.id]?.visited && isVerifiedVisit(placeProgress[place.id]))
         );
         const remainingStops = placesToSave.filter(
-          (place) => !(placeProgress[place.id]?.visited && placeProgress[place.id]?.verifiedByGemini)
+          (place) => !(placeProgress[place.id]?.visited && isVerifiedVisit(placeProgress[place.id]))
         );
         const computedStatus = isCompletedTour
           ? 'completed'
@@ -2630,6 +2653,7 @@ const MyTourStart = () => {
             pointsEarned: Number(progress.pointsEarned || 0),
             proofImageUri: progress.proofImageUri || null,
             verifiedByGemini: Boolean(progress.verifiedByGemini),
+            verifiedByLocation: progress.verifiedByLocation === true,
             verificationConfidence: Number(progress.verificationConfidence || 0),
             addedByUser: Boolean(progress.addedByUser),
             order: index + 1,
@@ -2644,6 +2668,7 @@ const MyTourStart = () => {
             pointsEarned: 0,
             proofImageUri: progress.proofImageUri || null,
             verifiedByGemini: Boolean(progress.verifiedByGemini),
+            verifiedByLocation: progress.verifiedByLocation === true,
             verificationConfidence: Number(progress.verificationConfidence || 0),
             addedByUser: false,
             order: index + 1,
@@ -2938,13 +2963,47 @@ const MyTourStart = () => {
       destinationNotificationStopRef.current !== nearestPendingStop.id) {
       destinationNotificationStopRef.current = nearestPendingStop.id;
       showDestinationReadyNotification(nearestPendingStop.title);
+      void recordInboxNotification(user?.id, {
+        id: `arrival:${tourIdRef.current || routeId}:${nearestPendingStop.id}`,
+        title: 'You can verify your visit',
+        body: `${nearestPendingStop.title} is within 100 meters. You can scan and verify it now.`,
+      });
     } else if (
       distance > VISIT_DISTANCE_THRESHOLD_METERS + 30 &&
       destinationNotificationStopRef.current === nearestPendingStop.id
     ) {
       destinationNotificationStopRef.current = null;
     }
-  }, [currentLocation, nearestPendingStop, tourStarted]);
+  }, [currentLocation, nearestPendingStop, routeId, tourStarted, user?.id]);
+
+  const missedStopRef = useRef({ stopId: '', inside: false, lastFixAt: 0, outsideFixes: 0 });
+  useEffect(() => {
+    const stopId = tourStarted ? nearestPendingStop?.id || '' : '';
+    if (missedStopRef.current.stopId !== stopId) {
+      missedStopRef.current = { stopId, inside: false, lastFixAt: 0, outsideFixes: 0 };
+    }
+    if (!stopId || !nearestPendingStop || !currentLocation) return;
+
+    const fix = lastAcceptedLocationFixRef.current;
+    if (!fix || Date.now() - fix.timestamp > MAX_INITIAL_FIX_AGE_MS ||
+      distanceMetersBetween(fix.coordinate, currentLocation) > 5) return;
+    const distance = distanceMetersBetween(fix.coordinate, nearestPendingStop.coordinate);
+    const result = updateVisitBoundary(
+      missedStopRef.current, distance, fix.accuracy, fix.timestamp, scanVisible,
+    );
+    missedStopRef.current = { stopId, ...result.state };
+    if (!result.exited) return;
+
+    const title = 'Visit still pending';
+    const message = `${nearestPendingStop.title} still needs a photo. Return within 100 meters to verify your visit.`;
+    showInfo(title, message);
+    void showMissedStopNotification(title, message);
+    void recordInboxNotification(user?.id, {
+      id: `missed:${tourIdRef.current || routeId}:${stopId}`,
+      title,
+      body: message,
+    });
+  }, [currentLocation, nearestPendingStop, routeId, scanVisible, tourStarted, user?.id]);
 
   // Continuous GPS tracking — runs while the screen is mounted.
   useEffect(() => {
@@ -2988,91 +3047,13 @@ const MyTourStart = () => {
             accuracy,
             timestamp: Number(position.timestamp),
             speed: speed ?? undefined,
+            heading: position.coords.heading ?? undefined,
           })) {
             return;
           }
           locationBlockedOnEntryRef.current = false;
           locationUnavailableErrorsRef.current = 0;
           setLocationUnavailable(false);
-
-          const heading = position.coords.heading;
-          const activeRoad = roadSegmentsRef.current[0];
-          const routeGeometryIsCurrent =
-            renderedRouteStopsKeyRef.current.length > 0 &&
-            renderedRouteStopsKeyRef.current === latestRouteStopsKeyRef.current;
-          const routeProjection =
-            routeGeometryIsCurrent && isRenderableRouteSegment(activeRoad)
-              ? projectPointOnPolyline(next, activeRoad)
-              : null;
-          const distanceFromRoute = routeProjection
-            ? distanceMetersBetween(next, routeProjection.point)
-            : Number.POSITIVE_INFINITY;
-          const routeHeading =
-            routeProjection &&
-              distanceFromRoute <= Math.max(25, currentLocationAccuracyRef.current * 1.5)
-              ? bearingAlongPolyline(next, activeRoad, 24)
-              : null;
-
-          const previousCourseCoordinate = movementCourseOriginRef.current;
-          const numericSpeed = Number(speed);
-          const speedIsExplicitlyStationary =
-            Number.isFinite(numericSpeed) &&
-            numericSpeed >= 0 &&
-            numericSpeed < 0.4;
-          if (speedIsExplicitlyStationary) {
-            trustedMovementHeadingRef.current = null;
-          }
-          const minimumCourseDistance = Math.max(
-            5,
-            Math.min(8, currentLocationAccuracyRef.current * 0.5),
-          );
-          const coordinateMovementDistance = previousCourseCoordinate
-            ? distanceMetersBetween(previousCourseCoordinate, next)
-            : 0;
-          const coordinateMovementHeading =
-            previousCourseCoordinate &&
-              !speedIsExplicitlyStationary &&
-              coordinateMovementDistance >= minimumCourseDistance
-              ? bearingBetween(previousCourseCoordinate, next)
-              : null;
-          const headingIsFromMovement =
-            Number.isFinite(numericSpeed) && numericSpeed >= 0.4;
-          const nativeMovementHeading =
-            headingIsFromMovement &&
-              typeof heading === 'number' &&
-              Number.isFinite(heading) &&
-              // Android's geolocation bridge reports 0 when the Location has
-              // no bearing. Treat exact zero as unknown; a genuine northward
-              // course is derived from displacement on the next fix.
-              heading > 0 &&
-              heading <= 360
-              ? heading
-              : null;
-          const trustedMovementHeading =
-            coordinateMovementHeading ?? nativeMovementHeading;
-
-          if (
-            !previousCourseCoordinate ||
-            speedIsExplicitlyStationary ||
-            coordinateMovementHeading !== null
-          ) {
-            movementCourseOriginRef.current = next;
-          }
-
-          // Real movement owns the camera direction. The old route bearing
-          // is only a fallback; otherwise a turn on a side street keeps the
-          // camera pointed down the road the user already left.
-          if (trustedMovementHeading !== null) {
-            reportedHeadingLocationRef.current = next;
-            trustedMovementHeadingRef.current = {
-              heading: trustedMovementHeading,
-              coordinate: next,
-              timestamp: Date.now(),
-            };
-            updateNavigationHeading(trustedMovementHeading, true);
-          } else if (routeHeading !== null) {
-            updateNavigationHeading(routeHeading);
-          }
         },
         (error) => {
           if (Number(error?.code) === 1) {
@@ -3108,52 +3089,23 @@ const MyTourStart = () => {
         watchIdRef.current = null;
       }
     };
-  }, [applyLiveLocationFix, updateNavigationHeading]);
+  }, [applyLiveLocationFix]);
 
-  // Some devices omit course/heading from fixes. Derive it from meaningful
-  // movement so cycling/driving navigation still rotates in the direction of
-  // travel, while ignoring sub-three-metre GPS drift when stationary.
   useEffect(() => {
-    if (!currentLocation) return;
-    const previous = previousHeadingLocationRef.current;
-    if (!previous) {
-      previousHeadingLocationRef.current = currentLocation;
+    if (!currentLocation || !tourStarted) return;
+    const movement = trustedMovementHeadingRef.current;
+    if (movement && Date.now() - movement.timestamp <= 8_000) {
+      updateNavigationHeading(movement.heading);
       return;
     }
-    const reportedAt = reportedHeadingLocationRef.current;
-    if (
-      reportedAt?.[0] === currentLocation[0] &&
-      reportedAt?.[1] === currentLocation[1]
-    ) {
-      reportedHeadingLocationRef.current = null;
-      previousHeadingLocationRef.current = currentLocation;
-      return;
+    const road = roadSegmentsRef.current[0];
+    if (renderedRouteStopsKeyRef.current === latestRouteStopsKeyRef.current &&
+      isRenderableRouteSegment(road) &&
+      snapLocationToRoad(currentLocation, road, currentLocationAccuracyRef.current)) {
+      const routeHeading = bearingAlongPolyline(currentLocation, road);
+      if (routeHeading !== null) updateNavigationHeading(routeHeading);
     }
-    const latestFix = lastAcceptedLocationFixRef.current;
-    if (latestFix?.speed !== null && latestFix?.speed !== undefined && latestFix.speed < 0.4) {
-      // Do not turn the camera or force a reroute from GPS drift while the
-      // provider explicitly says the user is stationary.
-      trustedMovementHeadingRef.current = null;
-      previousHeadingLocationRef.current = currentLocation;
-      return;
-    }
-    const movementDistance = distanceMetersBetween(previous, currentLocation);
-    const minimumCourseDistance = Math.max(
-      5,
-      Math.min(8, (latestFix?.accuracy || currentLocationAccuracyRef.current) * 0.5),
-    );
-    if (movementDistance < minimumCourseDistance) return;
-    const movementHeading = bearingBetween(previous, currentLocation);
-    if (movementHeading !== null) {
-      previousHeadingLocationRef.current = currentLocation;
-      trustedMovementHeadingRef.current = {
-        heading: movementHeading,
-        coordinate: currentLocation,
-        timestamp: Date.now(),
-      };
-      updateNavigationHeading(movementHeading, true);
-    }
-  }, [currentLocation, updateNavigationHeading]);
+  }, [currentLocation, routeGeometryVersion, tourStarted, updateNavigationHeading]);
 
   // Lock in the tour's GPS origin as soon as the tour is running and we
   // have a GPS fix. The origin anchors the Mapbox Optimization API call
@@ -3190,26 +3142,98 @@ const MyTourStart = () => {
     );
   }, [currentLocation, tourStarted]);
 
-  // Keep the user low in the viewport so more of the forward-facing route is
-  // visible, like a turn-by-turn navigation camera.
+  const pendingNavigableStops = useMemo(
+    () =>
+      (tourStarted || hasVisitedProgress) && orderedRemainingStops.length > 0
+        ? orderedRemainingStops
+        : orderedPlaceStops,
+    [hasVisitedProgress, orderedPlaceStops, orderedRemainingStops, tourStarted]
+  );
+
+  const pendingRouteStopsKey = useMemo(
+    () => pendingNavigableStops.map((stop) => stop.id).join(','),
+    [pendingNavigableStops]
+  );
+
+  const snapToActiveRoad = useCallback((location: Coord) => {
+    if (!tourStarted || !pendingRouteStopsKey || renderedRouteStopsKey !== pendingRouteStopsKey) {
+      return null;
+    }
+    const activeRoad = roadSegments[0];
+    if (!isRenderableRouteSegment(activeRoad)) return null;
+    const movement = trustedMovementHeadingRef.current;
+    const course = movement && Date.now() - movement.timestamp <= 8_000 &&
+      distanceMetersBetween(movement.coordinate, location) <= 8
+      ? movement.heading
+      : null;
+    if (isCrossingRoad(location, activeRoad, course)) return null;
+    return snapLocationToRoad(location, activeRoad, currentLocationAccuracyRef.current);
+  }, [pendingRouteStopsKey, renderedRouteStopsKey, roadSegments, tourStarted]);
+
+  const snappedUserLocation = useMemo(
+    () => currentLocation && snapToActiveRoad(currentLocation),
+    [currentLocation, snapToActiveRoad],
+  );
+  const followLocation = snappedUserLocation || currentLocation;
+  const cameraHeading = useMemo(() => {
+    const activeRoad = roadSegments[0];
+    if (!snappedUserLocation || !isRenderableRouteSegment(activeRoad)) return userHeading;
+    const routeHeading = bearingAlongPolyline(snappedUserLocation, activeRoad, 30);
+    // Look into a nearby bend while the route agrees with the live course.
+    // A sharp disagreement at a junction leaves the camera on the GPS course.
+    return routeHeading !== null && headingDifferenceDegrees(userHeading, routeHeading) <= 60
+      ? smoothHeading(userHeading, routeHeading, 0.4)
+      : userHeading;
+  }, [roadSegments, snappedUserLocation, userHeading]);
+
+  const summaryBottom = summaryHeight ||
+    (compactNavigation ? 112 : NAVIGATION_SUMMARY_HEIGHT) + safeAreaInsets.bottom;
+  const bannerTop = nearestPendingStop && currentLocation
+    ? bannerBottom || (compactNavigation ? 78 : NAVIGATION_BANNER_SAFE_HEIGHT)
+    : 0;
+  const navigationCameraPadding = useMemo(() => getNavigationCameraPadding(
+    mapSize.height || window.height, bannerTop, summaryBottom, safeAreaInsets.left, safeAreaInsets.right,
+  ), [bannerTop, mapSize.height, safeAreaInsets.left, safeAreaInsets.right, summaryBottom, window.height]);
+  const lastFollowCameraRef = useRef<{
+    coordinate: Coord;
+    heading: number;
+    pitch: number;
+    padding: typeof navigationCameraPadding;
+    recenterRequest: number;
+  } | null>(null);
   useEffect(() => {
-    if (!mapReady || !nativeMapReady || !tourStarted || followMode !== 'follow' || !currentLocation) return;
-    const heading =
-      typeof userHeading === 'number' && userHeading >= 0 && userHeading <= 360
-        ? userHeading
-        : 0;
-    cameraRef.current?.setCamera({
-      centerCoordinate: currentLocation,
-      zoomLevel,
-      heading,
-      pitch: NAVIGATION_CAMERA_PITCH,
+    const camera = cameraRef.current;
+    if (!camera || !isFocused || !mapReady || !nativeMapReady || !tourStarted ||
+      followMode !== 'follow' || !followLocation) {
+      lastFollowCameraRef.current = null;
+      return;
+    }
+    const pitch = compactNavigation ? 28 : NAVIGATION_CAMERA_PITCH;
+    const previous = lastFollowCameraRef.current;
+    const shouldRecenter = !previous || previous.recenterRequest !== recenterRequest;
+    if (
+      !shouldRecenter && previous.pitch === pitch && previous.padding === navigationCameraPadding &&
+      distanceMetersBetween(previous.coordinate, followLocation) < 1.5 &&
+      headingDifferenceDegrees(previous.heading, cameraHeading) < 3
+    ) return;
+
+    lastFollowCameraRef.current = {
+      coordinate: followLocation, heading: cameraHeading, pitch,
+      padding: navigationCameraPadding, recenterRequest,
+    };
+    camera.setCamera({
+      centerCoordinate: followLocation,
+      zoomLevel: NAVIGATION_FOLLOW_ZOOM,
+      heading: cameraHeading,
+      pitch,
       padding: navigationCameraPadding,
-      // Keep this far shorter than the GPS interval: it makes a turn feel
-      // natural without allowing the camera to fall behind the live marker.
-      animationDuration: 180,
-      animationMode: 'linearTo',
+      animationDuration: shouldRecenter ? 300 : 160,
+      animationMode: shouldRecenter ? 'easeTo' : 'linearTo',
     });
-  }, [currentLocation, followMode, mapReady, nativeMapReady, navigationCameraPadding, tourStarted, userHeading, zoomLevel]);
+  }, [
+    cameraHeading, compactNavigation, followLocation, followMode, isFocused, mapReady, nativeMapReady,
+    navigationCameraPadding, recenterRequest, tourStarted,
+  ]);
 
   // On next-stop transition, briefly frame both user and the new pending stop
   // before resuming follow mode.
@@ -3235,9 +3259,17 @@ const MyTourStart = () => {
     return () => clearTimeout(timer);
   }, [nearestPendingStop, currentLocation, tourStarted]);
 
+  const introZoomTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (introZoomTimerRef.current) {
+      clearTimeout(introZoomTimerRef.current);
+      introZoomTimerRef.current = null;
+    }
+  }, [tourStarted]);
+
   useEffect(() => {
     // Guard: Don't run if map isn't ready or we don't have location yet
-    if (tourStarted || !mapReady || !currentLocation || !nearestPendingStop || introPlayedRef.current) {
+    if (isCompletedTour || tourStarted || !mapReady || !currentLocation || !nearestPendingStop || introPlayedRef.current) {
       return;
     }
 
@@ -3259,7 +3291,9 @@ const MyTourStart = () => {
       cameraRef.current?.fitBounds(ne, sw, [180, 60, 220, 60], 1400);
 
       // Phase 2 — after the user has seen the full route, zoom in on them.
-      setTimeout(() => {
+      introZoomTimerRef.current = setTimeout(() => {
+        introZoomTimerRef.current = null;
+        if (tourStartedRef.current) return;
         cameraRef.current?.setCamera({
           centerCoordinate: currentLocation,
           zoomLevel: 16,
@@ -3271,7 +3305,7 @@ const MyTourStart = () => {
     }, 500);
 
     return () => clearTimeout(startTimer);
-  }, [currentLocation, mapReady, nearestPendingStop, orderedRemainingStops, tourStarted]);
+  }, [currentLocation, isCompletedTour, mapReady, nearestPendingStop, orderedRemainingStops, tourStarted]);
   useEffect(() => {
     if (!cameraRef.current || !mapReady) {
       return;
@@ -3280,7 +3314,7 @@ const MyTourStart = () => {
     // Skip the auto-fit to full-route bounds when the intro sequence is
     // responsible for framing the camera on the next destination. Without
     // this guard, the bounds-fit immediately overrides the intro's zoom.
-    if (nearestPendingStop) {
+    if (isCompletedTour || tourStarted || nearestPendingStop) {
       return;
     }
 
@@ -3317,20 +3351,7 @@ const MyTourStart = () => {
     const sw: [number, number] = [Math.min(...longitudes), Math.min(...latitudes)];
 
     cameraRef.current.fitBounds(ne, sw, [170, 36, 180, 36], 900);
-  }, [accessSegmentsByLeg, airSegments, completedAccessSegments, completedAirSegments, completedRoadSegments, mapReady, nearestPendingStop, orderedPlaceStops, roadSegments]);
-
-  const pendingNavigableStops = useMemo(
-    () =>
-      (tourStarted || hasVisitedProgress) && orderedRemainingStops.length > 0
-        ? orderedRemainingStops
-        : orderedPlaceStops,
-    [hasVisitedProgress, orderedPlaceStops, orderedRemainingStops, tourStarted]
-  );
-
-  const pendingRouteStopsKey = useMemo(
-    () => pendingNavigableStops.map((stop) => stop.id).join(','),
-    [pendingNavigableStops]
-  );
+  }, [accessSegmentsByLeg, airSegments, completedAccessSegments, completedAirSegments, completedRoadSegments, isCompletedTour, mapReady, nearestPendingStop, orderedPlaceStops, roadSegments, tourStarted]);
 
   useEffect(() => {
     setRouteCalculationError(null);
@@ -3448,12 +3469,9 @@ const MyTourStart = () => {
         : tourStarted && currentLocation && activeAirSegment
           ? distanceMetersBetween(currentLocation, activeAirSegment[0])
           : 0;
-    const accuracyAwareRerouteDistance = Math.min(
-      MAX_OFF_ROUTE_REROUTE_DISTANCE_METERS,
-      Math.max(
-        MIN_OFF_ROUTE_REROUTE_DISTANCE_METERS,
-        currentLocationAccuracyRef.current * 0.75
-      )
+    const accuracyAwareRerouteDistance = Math.max(
+      MIN_OFF_ROUTE_REROUTE_DISTANCE_METERS,
+      currentLocationAccuracyRef.current * 1.25,
     );
     const activeProgressMeters =
       activeRoadSegment && activeRoadProjection
@@ -3488,51 +3506,34 @@ const MyTourStart = () => {
       trustedMovement &&
       activeRouteHeading !== null &&
       currentLocationAccuracyRef.current <= 25 &&
-      offRouteDistance >= 3 &&
       headingDifferenceDegrees(trustedMovement.heading, activeRouteHeading) >=
         WRONG_DIRECTION_REROUTE_DEGREES
     );
+    const crossingRoad = Boolean(
+      currentLocation && activeRoadSegment && trustedMovementIsCurrent && trustedMovement &&
+      currentLocationAccuracyRef.current <= 30 &&
+      isCrossingRoad(currentLocation, activeRoadSegment, trustedMovement.heading) &&
+      offRouteDistance >= Math.max(7, currentLocationAccuracyRef.current * 0.6)
+    );
+    const latestNavigationFix = lastAcceptedLocationFixRef.current;
     const hasOffRouteFix =
+      latestNavigationFix &&
+      Date.now() - latestNavigationFix.timestamp <= MAX_INITIAL_FIX_AGE_MS &&
       tourStarted &&
       Boolean(activeLegSegment) &&
-      (
-        offRouteDistance >= accuracyAwareRerouteDistance ||
-        hasBacktrackedOnActiveRoad ||
-        hasWrongDirectionFix
-      );
-    if (hasOffRouteFix) {
-      const now = Date.now();
-      const previousEvidence = offRouteEvidenceRef.current;
-      const locationKey = currentLocation
-        ? `${currentLocation[0].toFixed(6)},${currentLocation[1].toFixed(6)}`
-        : '';
-      if (locationKey !== previousEvidence.locationKey) {
-        offRouteEvidenceRef.current = {
-          count: now - previousEvidence.lastFixAt <= 8_000
-            ? previousEvidence.count + 1
-            : 1,
-          lastFixAt: now,
-          locationKey,
-        };
-      }
-    } else {
-      offRouteEvidenceRef.current = { count: 0, lastFixAt: 0, locationKey: '' };
-    }
-    // A single bad GPS sample at a signal must never replace the road route.
-    // A precise fix reroutes immediately; less accurate GPS still needs a
-    // second fix so a signal-side bounce cannot replace a valid road route.
-    const requiredConfirmationCount =
-      hasWrongDirectionFix ||
-      offRouteDistance >= Math.max(
-        DEFINITE_OFF_ROUTE_REROUTE_METERS,
-        currentLocationAccuracyRef.current * 1.5,
-      ) ||
-      currentLocationAccuracyRef.current <= PRECISE_REROUTE_ACCURACY_METERS
-        ? 1
-        : OFF_ROUTE_REROUTE_CONFIRMATION_COUNT;
+      (!activeRoadSegment || currentLocationAccuracyRef.current <= 45) &&
+      (offRouteDistance >= accuracyAwareRerouteDistance || crossingRoad ||
+        (hasBacktrackedOnActiveRoad && hasWrongDirectionFix));
+
+    const evidence = trackOffRouteEvidence(
+      offRouteEvidenceRef.current,
+      activeProgressKey,
+      hasOffRouteFix ? currentLocation : null,
+      latestNavigationFix?.timestamp ?? 0,
+    );
+    offRouteEvidenceRef.current = evidence;
     const needsOffRouteRefresh =
-      hasOffRouteFix &&
-      offRouteEvidenceRef.current.count >= requiredConfirmationCount;
+      (evidence?.count ?? 0) >= OFF_ROUTE_REROUTE_CONFIRMATION_COUNT;
 
     if (hasCompleteRoute && !needsOffRouteRefresh) {
       return;
@@ -3563,7 +3564,7 @@ const MyTourStart = () => {
       // never got a chance to commit.
       !isRenderableRouteSegment(currentRoadSegments[0]) &&
       !isRenderableRouteSegment(currentAirSegments[0]) &&
-      distanceMetersBetween(inFlight.origin, currentLocation) >= 8
+      distanceMetersBetween(inFlight.origin, currentLocation) >= 30
     );
     // Replace an in-flight active reroute only when the user has materially
     // moved or turned again. That keeps normal cellular requests stable but
@@ -3579,13 +3580,13 @@ const MyTourStart = () => {
             Boolean(
               inFlight.origin &&
               currentLocation &&
-              distanceMetersBetween(inFlight.origin, currentLocation) >= 8
+              distanceMetersBetween(inFlight.origin, currentLocation) >= 55
             ) ||
             Boolean(
               inFlight.heading !== null &&
               trustedMovementIsCurrent &&
               trustedMovement &&
-              headingDifferenceDegrees(inFlight.heading, trustedMovement.heading) >= 25
+              headingDifferenceDegrees(inFlight.heading, trustedMovement.heading) >= 60
             )
           )
         )
@@ -3783,7 +3784,7 @@ const MyTourStart = () => {
             // accept a stale result where a later loop passes near the user.
             const returnedRoutePrefix = takePolylinePrefix(
               returnedActiveSegment,
-              150,
+              Math.max(150, distanceMetersBetween(requestOrigin, liveLocationAfterRequest) * 2),
             );
             const liveProjection = projectPointOnPolyline(
               liveLocationAfterRequest,
@@ -3794,7 +3795,7 @@ const MyTourStart = () => {
               liveProjection.point
             );
             if (liveDistanceFromReturnedRoute >= accuracyAwareRerouteDistance) {
-              scheduleRetry(0, false);
+              scheduleRetry();
               return;
             }
           }
@@ -4015,8 +4016,8 @@ const MyTourStart = () => {
     tourStarted,
   ]);
 
-  // Keep the grey progress monotonic for the active road. Moving backwards,
-  // going temporarily off-route, or replacing the red route must never make
+  // Keep the completed progress monotonic for the active road. Moving backwards,
+  // going temporarily off-route, or replacing the pending route must never make
   // already-covered road disappear from the original tour history.
   useEffect(() => {
     if (!tourStarted || !currentLocation) return;
@@ -4053,104 +4054,65 @@ const MyTourStart = () => {
     setActiveTravelledRoadSegment(completed);
   }, [currentLocation, routeGeometryVersion, tourStarted]);
 
+  // Resolve the approach origin once. Later GPS updates must not append a
+  // second route or make the completed overview move while it is being viewed.
   useEffect(() => {
+    if (!isCompletedTour || completedViewOrigin !== undefined) return;
+    const origin = tourOrigin || currentLocation;
+    if (origin) {
+      setCompletedViewOrigin(origin);
+      return;
+    }
+    const timer = setTimeout(() => setCompletedViewOrigin(null), 2_500);
+    return () => clearTimeout(timer);
+  }, [completedViewOrigin, currentLocation, isCompletedTour, tourOrigin]);
+
+  useEffect(() => {
+    if (isCompletedTour && completedViewOrigin === undefined) return;
+    const origin = isCompletedTour ? completedViewOrigin : tourOrigin;
+    const stopCoordinates = isCompletedTour
+      ? completedStopCoordinates
+      : visitedPlaceStops.map(stop => stop.coordinate);
+    const firstStop = stopCoordinates[0];
     const completedStops = [
-      ...(tourOrigin && visitedStopsInVisitOrder.length > 0
-        ? [tourOrigin]
-        : []),
-      ...visitedStopsInVisitOrder.map((stop) => stop.coordinate),
+      ...(origin && firstStop && distanceMetersBetween(origin, firstStop) >= 1 ? [origin] : []),
+      ...stopCoordinates,
     ];
 
     if (completedStops.length < 2) {
       setCompletedRoadSegments([]);
       setCompletedAirSegments([]);
       setCompletedAccessSegments([]);
+      if (isCompletedTour) setCompletedRouteStatus('ready');
       return;
     }
 
-    let isMounted = true;
-    const fetchCompletedRoute = async () => {
-      try {
-        const next = await buildRouteSegments(completedStops as [number, number][]);
-        if (!isMounted) return;
-        const hasUsableCompletedRoute =
-          next.road.some(isRenderableRouteSegment) ||
-          next.air.some(isRenderableRouteSegment);
-        if (hasUsableCompletedRoute) {
-          setCompletedRoadSegments(next.road);
-          setCompletedAirSegments(next.air);
-          setCompletedAccessSegments(next.accessSegmentsByLeg.flat());
-        }
-      } catch {
-        // Preserve the last valid completed route during transient network
-        // failures. Completed road history must never blink off the map.
+    let cancelled = false;
+    if (isCompletedTour) setCompletedRouteStatus('loading');
+    void buildRouteSegments(completedStops).then(next => {
+      if (cancelled) return;
+      const complete = next.road.every((segment, index) =>
+        isRenderableRouteSegment(segment) || isRenderableRouteSegment(next.air[index])
+      );
+      if (isCompletedTour && !complete) {
+        setCompletedRouteStatus('failed');
+        return;
       }
-    };
+      if (isCompletedTour || next.road.some(isRenderableRouteSegment) || next.air.some(isRenderableRouteSegment)) {
+        setCompletedRoadSegments(next.road);
+        setCompletedAirSegments(next.air);
+        setCompletedAccessSegments(next.accessSegmentsByLeg.flat());
+      }
+      if (isCompletedTour) setCompletedRouteStatus('ready');
+    }).catch(() => {
+      if (!cancelled && isCompletedTour) setCompletedRouteStatus('failed');
+    });
 
-    fetchCompletedRoute();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [buildRouteSegments, tourOrigin, visitedStopsInVisitOrder]);
+    return () => { cancelled = true; };
+  }, [buildRouteSegments, completedRouteRetry, completedStopCoordinates, completedViewOrigin, isCompletedTour, tourOrigin, visitedPlaceStops]);
 
   useEffect(() => {
-    if (!isCompletedTour || !currentLocation) {
-      setCompletedApproachRoadSegments([]);
-      setCompletedApproachAirSegments([]);
-      setCompletedApproachAccessSegments([]);
-      return;
-    }
-
-    const firstCompletedStop =
-      visitedStopsInVisitOrder[0]?.coordinate || orderedPlaceStops[0]?.coordinate;
-
-    if (!firstCompletedStop) {
-      setCompletedApproachRoadSegments([]);
-      setCompletedApproachAirSegments([]);
-      setCompletedApproachAccessSegments([]);
-      return;
-    }
-
-    const sameSpot =
-      Math.abs(firstCompletedStop[0] - currentLocation[0]) < 0.000001 &&
-      Math.abs(firstCompletedStop[1] - currentLocation[1]) < 0.000001;
-
-    if (sameSpot) {
-      setCompletedApproachRoadSegments([]);
-      setCompletedApproachAirSegments([]);
-      setCompletedApproachAccessSegments([]);
-      return;
-    }
-
-    let isMounted = true;
-    const lineStops: [number, number][] = [currentLocation, firstCompletedStop];
-
-    const fetchApproachRoute = async () => {
-      try {
-        const next = await buildRouteSegments(lineStops);
-        if (!isMounted) return;
-        setCompletedApproachRoadSegments(next.road);
-        setCompletedApproachAirSegments(next.air);
-        setCompletedApproachAccessSegments(next.accessSegmentsByLeg.flat());
-      } catch {
-        if (isMounted) {
-          setCompletedApproachRoadSegments([]);
-          setCompletedApproachAirSegments([]);
-          setCompletedApproachAccessSegments([]);
-        }
-      }
-    };
-
-    fetchApproachRoute();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [buildRouteSegments, currentLocation, isCompletedTour, orderedPlaceStops, visitedStopsInVisitOrder]);
-
-  useEffect(() => {
-    if (!cameraRef.current || !mapReady || !isCompletedTour) {
+    if (!cameraRef.current || !mapReady || !nativeMapReady || !isCompletedTour || completedRouteStatus !== 'ready') {
       return;
     }
 
@@ -4159,7 +4121,9 @@ const MyTourStart = () => {
       ...completedAirSegments.flat(),
       ...completedAccessSegments.flat(),
     ];
-    const fallbackCoords = orderedPlaceStops.map((stop) => stop.coordinate);
+    const fallbackCoords = completedStopCoordinates.length > 0
+      ? completedStopCoordinates
+      : orderedPlaceStops.map((stop) => stop.coordinate);
     const coordinates =
       completedCoords.length >= 2 ? completedCoords : fallbackCoords;
 
@@ -4187,8 +4151,11 @@ const MyTourStart = () => {
     completedAirSegments,
     completedAccessSegments,
     completedRoadSegments,
+    completedRouteStatus,
+    completedStopCoordinates,
     isCompletedTour,
     mapReady,
+    nativeMapReady,
     orderedPlaceStops,
   ]);
 
@@ -4203,13 +4170,12 @@ const MyTourStart = () => {
 
   const activeRouteLine = useMemo<FeatureCollection<LineString>>(
     () => {
-      if (
-        !(tourStarted || hasVisitedProgress)
-      ) {
+      if (!tourStarted && !hasVisitedProgress) {
         return { type: 'FeatureCollection', features: [] };
       }
 
-      const activeSegment = isRenderableRouteSegment(roadSegments[0])
+      const hasRoadRoute = isRenderableRouteSegment(roadSegments[0]);
+      const activeSegment = hasRoadRoute
         ? roadSegments[0]
         : isRenderableRouteSegment(airSegments[0])
           ? airSegments[0]
@@ -4221,7 +4187,7 @@ const MyTourStart = () => {
       // GPS can drift while stopped, slowing down, or at a turn. Keep the
       // last valid active road visible during that short reroute window; the
       // reroute effect replaces it as soon as Directions returns. Rendering
-      // an empty collection here made the red navigation line flicker away.
+      // an empty collection here made the navigation line flicker away.
       const projectedRemaining = currentLocation
         ? buildLiveRoadGeometry(activeSegment, currentLocation,
           NAVIGATION_ACCESS_CONNECTOR_MIN_METERS).remaining
@@ -4234,7 +4200,10 @@ const MyTourStart = () => {
 
       return {
         type: 'FeatureCollection',
-        features: remaining.length >= 2 ? [makeRouteFeature(remaining)] : [],
+        features: [{
+          ...makeRouteFeature(remaining),
+          properties: { approximate: !hasRoadRoute },
+        }],
       };
     },
     [
@@ -4248,23 +4217,20 @@ const MyTourStart = () => {
   );
 
   const routeLine = useMemo<FeatureCollection<LineString>>(
-    () => ({
-      type: 'FeatureCollection',
-      features: [
-        ...(
-          (tourStarted || hasVisitedProgress)
-            ? roadSegments.slice(1)
-            : roadSegments
-        ),
-        ...(
-          (tourStarted || hasVisitedProgress)
-            ? airSegments.slice(1)
-            : airSegments
-        ),
-      ]
-        .filter(isRenderableRouteSegment)
-        .map(makeRouteFeature),
-    }),
+    () => {
+      // The active layer already draws the approach to the next location.
+      const firstLocationLeg = tourStarted || hasVisitedProgress ? 1 : 0;
+      return {
+        type: 'FeatureCollection',
+        features: [
+          ...roadSegments.slice(firstLocationLeg).filter(isRenderableRouteSegment).map(makeRouteFeature),
+          ...airSegments.slice(firstLocationLeg).filter(isRenderableRouteSegment).map((segment) => ({
+            ...makeRouteFeature(segment),
+            properties: { approximate: true },
+          })),
+        ],
+      };
+    },
     [
       airSegments,
       hasVisitedProgress,
@@ -4391,29 +4357,11 @@ const MyTourStart = () => {
     [tourOriginAccessSegment],
   );
 
-  const completedApproachRouteLine = useMemo<FeatureCollection<LineString>>(
-    () => ({
-      type: 'FeatureCollection',
-      features: [...completedApproachRoadSegments, ...completedApproachAirSegments]
-        .filter(isRenderableRouteSegment)
-        .map((seg) => ({
-          type: 'Feature' as const,
-          properties: {},
-          geometry: { type: 'LineString' as const, coordinates: seg },
-        })),
-    }),
-    [completedApproachAirSegments, completedApproachRoadSegments]
-  );
-
   const completedAccessConnectorDots = useMemo(
     () => makeAccessConnectorDots(completedAccessSegments),
     [completedAccessSegments]
   );
 
-  const completedApproachAccessConnectorDots = useMemo(
-    () => makeAccessConnectorDots(completedApproachAccessSegments),
-    [completedApproachAccessSegments]
-  );
   // Stop name labels (native SymbolLayer — renders at every zoom level reliably)
   const unvisitedStopLabels = useMemo<FeatureCollection<Point>>(() => ({
     type: 'FeatureCollection',
@@ -4499,6 +4447,24 @@ const MyTourStart = () => {
     routeGeometryMatchesCurrentStops,
   ]);
 
+  const [etaClock, setEtaClock] = useState(Date.now);
+  useEffect(() => {
+    if (!tourStarted) return;
+
+    const updateClock = () => setEtaClock(Date.now());
+    updateClock();
+    const timer = setInterval(() => {
+      if (AppState.currentState === 'active') updateClock();
+    }, 15_000);
+    const subscription = AppState.addEventListener('change', state => {
+      if (state === 'active') updateClock();
+    });
+    return () => {
+      clearInterval(timer);
+      subscription.remove();
+    };
+  }, [tourStarted]);
+
   const navigationProgress = useMemo(() => {
     if (
       !tourStarted ||
@@ -4562,7 +4528,6 @@ const MyTourStart = () => {
       nextStopDistanceMeters: activeRemainingDistance,
       totalDistanceMeters,
       totalDurationSeconds,
-      arrivalTime: new Date(Date.now() + totalDurationSeconds * 1000),
     };
   }, [
     airSegments,
@@ -4573,6 +4538,9 @@ const MyTourStart = () => {
     routeLegMetrics,
     tourStarted,
   ]);
+  const estimatedArrivalTime = navigationProgress
+    ? new Date(etaClock + navigationProgress.totalDurationSeconds * 1000)
+    : undefined;
 
   const retryRouteCalculation = useCallback(async () => {
     setRouteCalculationError(null);
@@ -4630,25 +4598,28 @@ const MyTourStart = () => {
       let x = Number(point?.[0] || 24) - DETAIL_CARD_WIDTH / 2;
       let y = Number(point?.[1] || 260) - DETAIL_CARD_HEIGHT - 42;
 
-      x = Math.max(16, Math.min(SCREEN_WIDTH - DETAIL_CARD_WIDTH - 16, x));
+      x = Math.max(16, Math.min((mapSize.width || window.width) - DETAIL_CARD_WIDTH - 16, x));
       if (y < 92) {
         y = Number(point?.[1] || 260) + 40;
       }
-      y = Math.min(SCREEN_HEIGHT - DETAIL_CARD_HEIGHT - 120, y);
+      y = Math.max(12, Math.min((mapSize.height || window.height) - DETAIL_CARD_HEIGHT - 20, y));
 
       setCardPosition({ x, y });
     } catch {
       setCardPosition({ x: 24, y: 260 });
     }
-  }, []);
+  }, [mapSize.height, mapSize.width, window.height, window.width]);
 
   const handleMarkerPress = useCallback(
     async (stop: TourStop) => {
+      if (tourStarted) setFollowMode('free');
+      setBrowseHeading(0);
       cameraRef.current?.setCamera({
         centerCoordinate: stop.coordinate,
         zoomLevel: 16.1,
         pitch: 0,
         heading: 0,
+        padding: { paddingTop: 0, paddingBottom: 0, paddingLeft: 0, paddingRight: 0 },
         animationDuration: 900,
         animationMode: 'flyTo',
       });
@@ -4663,7 +4634,7 @@ const MyTourStart = () => {
       setSelectedStop(stop);
       await updateSelectedStopPosition(stop);
     },
-    [updateSelectedStopPosition]
+    [tourStarted, updateSelectedStopPosition]
   );
 
   const handleEventMarkerPress = useCallback(
@@ -4828,9 +4799,6 @@ const MyTourStart = () => {
       setCompletedRoadSegments([]);
       setCompletedAirSegments([]);
       setCompletedAccessSegments([]);
-      setCompletedApproachRoadSegments([]);
-      setCompletedApproachAirSegments([]);
-      setCompletedApproachAccessSegments([]);
       roadSegmentsRef.current = [];
       airSegmentsRef.current = [];
       accessSegmentsByLegRef.current = [];
@@ -4892,7 +4860,7 @@ const MyTourStart = () => {
       }
 
       const hasVisited = Object.values(nextProgress).some(
-        (item) => item.visited && item.verifiedByGemini,
+        (item) => item.visited && isVerifiedVisit(item),
       );
       const forcePersist =
         forceCreate ||
@@ -4906,6 +4874,7 @@ const MyTourStart = () => {
         orderedPlacesForSave.length > 0 ? orderedPlacesForSave : activePlaceStops;
 
       const shouldDeferActiveSave =
+        !forceCreate &&
         tourStarted &&
         !optimizedOrder &&
         !savedTourOrder &&
@@ -4916,12 +4885,16 @@ const MyTourStart = () => {
       }
 
       const nextCurrentStopIndex = placesToSave.findIndex(
-        (place) => !(nextProgress[place.id]?.visited && nextProgress[place.id]?.verifiedByGemini)
+        (place) => !(nextProgress[place.id]?.visited && isVerifiedVisit(nextProgress[place.id]))
       );
       const remainingStops = placesToSave.filter(
-        (place) => !(nextProgress[place.id]?.visited && nextProgress[place.id]?.verifiedByGemini)
+        (place) => !(nextProgress[place.id]?.visited && isVerifiedVisit(nextProgress[place.id]))
       );
-      const computedStatus = remainingStops.length === 0 ? 'completed' : 'active';
+      const allEventsComplete = routeDetails.events.every(({ id }) => {
+        const progress = eventProgress[id];
+        return Boolean(progress?.expired || (progress?.attended && isVerifiedVisit(progress)));
+      });
+      const computedStatus = remainingStops.length === 0 && allEventsComplete ? 'completed' : 'active';
       const status = forcedStatus ?? computedStatus;
       const debugNavigableRoute = allStopsForPersistence.map((stop, i) => ({
         order: i + 1,
@@ -5321,56 +5294,40 @@ const MyTourStart = () => {
       setFollowMode('follow');
     }
 
-    const getPos = (): Promise<[number, number]> =>
-      new Promise((resolve, reject) => {
-        Geolocation.getCurrentPosition(
-          (pos) => {
-            if (!isFreshGpsPosition(pos)) {
-              reject(new Error('Stale GPS position'));
-              return;
-            }
-            const coordinate: [number, number] = [pos.coords.longitude, pos.coords.latitude];
-            lastMapLocationFixRef.current = {
-              coordinate,
-              timestamp: Number(pos.timestamp) > 0 ? Number(pos.timestamp) : Date.now(),
-              accuracy: Number(pos.coords.accuracy),
-            };
-            nativeLocationDisabledRef.current = false;
-            resolve(coordinate);
-          },
-          () => {
-            Geolocation.getCurrentPosition(
-              (pos) => {
-                if (!isFreshGpsPosition(pos)) {
-                  reject(new Error('Stale GPS position'));
-                  return;
-                }
-                const coordinate: [number, number] = [pos.coords.longitude, pos.coords.latitude];
-                lastMapLocationFixRef.current = {
-                  coordinate,
-                  timestamp: Number(pos.timestamp) > 0 ? Number(pos.timestamp) : Date.now(),
-                  accuracy: Number(pos.coords.accuracy),
-                };
-                nativeLocationDisabledRef.current = false;
-                resolve(coordinate);
-              },
-              reject,
-              { enableHighAccuracy: false, timeout: 10000, maximumAge: 0 }
-            );
-          },
-          // Network-assisted location is faster on a cold start. The
-          // timestamp is still validated above, so an old hostel fix cannot
-          // be accepted; the live high-accuracy watcher refines it afterward.
-          { enableHighAccuracy: false, timeout: 5000, maximumAge: 0 }
-        );
-      });
+    const getFix = (enableHighAccuracy: boolean) => new Promise<{
+      coordinate: Coord;
+      timestamp: number;
+      accuracy: number;
+    }>((resolve, reject) => {
+      Geolocation.getCurrentPosition(
+        (pos) => {
+          const { longitude, latitude, accuracy } = pos.coords;
+          if (
+            !isFreshGpsPosition(pos) ||
+            !Number.isFinite(longitude) || Math.abs(longitude) > 180 ||
+            !Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
+            !Number.isFinite(accuracy) || accuracy <= 0 ||
+            accuracy > MAX_ACCEPTED_GPS_ACCURACY_METERS
+          ) {
+            reject(new Error('No reliable GPS position'));
+            return;
+          }
+          resolve({ coordinate: [longitude, latitude], timestamp: Number(pos.timestamp), accuracy });
+        },
+        reject,
+        { enableHighAccuracy, timeout: enableHighAccuracy ? 5000 : 10000, maximumAge: 0 },
+      );
+    });
 
     try {
       if (!(await requestLocationPermission())) return;
-      const pos = await getPos();
-      setCurrentLocation(pos);
-      currentLocationRef.current = pos;
-      if (zoom) {
+      const fix = await getFix(true).catch(() => getFix(false));
+      if (nativeLocationDisabledRef.current) return;
+      if (applyLiveLocationFix(fix.coordinate, fix)) {
+        lastMapLocationFixRef.current = fix;
+      }
+      const pos = currentLocationRef.current;
+      if (zoom && pos) {
         cameraRef.current?.setCamera({
           centerCoordinate: pos,
           zoomLevel: 15,
@@ -5380,55 +5337,23 @@ const MyTourStart = () => {
         setFollowMode('follow');
       }
     } catch {
-      // Fail silently or show toast
+      // The live watcher can still provide a usable fix.
     }
-  }, []);
+  }, [applyLiveLocationFix]);
 
   const handleNavigationRecenter = useCallback(async () => {
-    // Always use the ref: it is updated directly by the live watcher and can
-    // be newer than the coordinate from the last React render.
-    let target = currentLocationRef.current;
-    if (!target) {
-      await handleCurrentLocation(false);
-      target = currentLocationRef.current;
-    }
-    if (!target) {
-      showInfo('Location unavailable', 'Waiting for your current GPS location.');
-      return;
-    }
-
-    const targetCoordinate: [number, number] = [...target];
-    const targetHeading = Number.isFinite(userHeading) ? userHeading : 0;
-    // Recenter goes straight to the validated live fix. Do not first frame
-    // route bounds: that produced the visible random-view hop before the
-    // camera eventually returned to the user.
-    setZoomLevel(NAVIGATION_FOLLOW_ZOOM);
+    setSelectedStop(null);
+    setSelectedEvent(null);
     setFollowMode('follow');
-    cameraRef.current?.setCamera({
-      centerCoordinate: targetCoordinate,
-      zoomLevel: NAVIGATION_FOLLOW_ZOOM,
-      heading: targetHeading,
-      pitch: NAVIGATION_CAMERA_PITCH,
-      padding: navigationCameraPadding,
-      animationDuration: 0,
-      animationMode: 'moveTo',
-    });
-  }, [handleCurrentLocation, navigationCameraPadding, userHeading]);
+    setRecenterRequest(request => request + 1);
 
-  // First road geometry can arrive after the GPS fix. Hand the initial tour
-  // camera to the same safe next-leg framing used by the recenter control.
-  const initialNavigationFrameKeyRef = useRef('');
-  useEffect(() => {
-    if (!tourStarted || !currentLocation || !pendingNavigableStops[0]) return;
-    if (!isRenderableRouteSegment(roadSegments[0]) && !isRenderableRouteSegment(airSegments[0])) return;
-    const frameKey = `${tourId || 'new'}:${pendingNavigableStops[0].id}`;
-    if (initialNavigationFrameKeyRef.current === frameKey) return;
-    initialNavigationFrameKeyRef.current = frameKey;
-    const timer = setTimeout(() => {
-      handleNavigationRecenter();
-    }, 120);
-    return () => clearTimeout(timer);
-  }, [airSegments, currentLocation, handleNavigationRecenter, pendingNavigableStops, roadSegments, tourId, tourStarted]);
+    if (!currentLocationRef.current) {
+      await handleCurrentLocation(false);
+      if (!currentLocationRef.current) {
+        showInfo('Location unavailable', 'Waiting for your current GPS location.');
+      }
+    }
+  }, [handleCurrentLocation]);
 
   useEffect(() => {
     handleCurrentLocation(false);
@@ -5637,6 +5562,36 @@ const MyTourStart = () => {
   };
 
 
+  const offerLocationVerification = (
+    destination: Coord,
+    photoIssue: 'blurry' | 'missing_identifiers',
+    complete: (coords: Coord, verifiedByLocation: boolean) => Promise<boolean>,
+  ) => ({
+    verified: false as const,
+    reason: photoIssue === 'blurry'
+      ? 'The photo is too blurry to confirm the stop.'
+      : 'The photo does not show enough identifiable features to confirm the stop.',
+    continueWithLocation: async (): Promise<boolean | VerificationFailure> => {
+      const coords = await getCurrentPositionAsync(8_000, 35).catch(() => null);
+      if (!coords || nativeLocationDisabledRef.current ||
+        !coords.every(Number.isFinite) || Math.abs(coords[0]) > 180 || Math.abs(coords[1]) > 90) {
+        return {
+          verified: false,
+          retryable: true,
+          reason: 'Could not confirm your precise location. Turn on Precise Location and try again.',
+        };
+      }
+      if (distanceMetersBetween(coords, destination) > VISIT_DISTANCE_THRESHOLD_METERS) {
+        return {
+          verified: false,
+          retryable: true,
+          reason: 'Move within 100 meters of this stop to confirm your visit.',
+        };
+      }
+      return complete(coords, true);
+    },
+  });
+
   const handleEventVerification = async (imageUri: string) => {
     const event = scanTargetEvent || selectedEvent || selectedStop?.event;
     if (!event) {
@@ -5698,61 +5653,25 @@ const MyTourStart = () => {
       captureDistanceMeters <= VISIT_DISTANCE_THRESHOLD_METERS,
     );
 
-    if (!ALLOW_ANY_IMAGE_FOR_TESTING && (!aiMatch.matched || !eventLocationMatched)) {
-      return {
-        verified: false,
-        retryable: aiMatch.retryable,
-        reason: aiMatch.reason || getVerificationFailureMessage(
-          event.title,
-          aiMatch.matched,
-          eventLocationMatched,
-          Boolean(captureCoordinates),
-        ),
-      } satisfies VerificationFailure;
-    }
-
-    try {
-      const coords = ALLOW_ANY_IMAGE_FOR_TESTING
-        ? currentLocation || eventCoordinate
-        : captureCoordinates;
-
-      const expectedNextStop = orderedRemainingStops[0];
-      const eventStopId = event.id;
-      if (expectedNextStop && expectedNextStop.id !== eventStopId) {
-        showInfo(
-          'Next Stop First',
-          `Please complete your next route stop first: ${expectedNextStop.title}.`
-        );
-        return false;
-      }
-
-      if (!coords) return false;
-
-      const visitedAt = new Date().toISOString();
-      const nextEventProgress = {
-        ...(eventProgress || {}),
-        [event.id]: {
-          ...((eventProgress || {})[event.id] || {}),
-          attended: true,
-          visited: true,
-          visitedAt,
-          proofImageUri: imageUri,
-          verifiedByGemini: true,
-          verificationConfidence: aiMatch.confidence,
-        },
-      };
-
-      preserveCurrentActiveLeg();
-      setEventProgress(nextEventProgress);
-      setSelectedEvent(null);
-      setSelectedStop(null);
-      setTourOrigin((prev) => prev || coords);
-      setCurrentLocation(coords);
-      showSuccess('Event Attended', `You checked in at ${event.title}.`);
-
-      // Persist updated event progress immediately so event shows as visited
-      // in `all_places` when saved to Firestore.
+    const complete = async (coords: Coord, verifiedByLocation: boolean) => {
       try {
+        const visitedAt = new Date().toISOString();
+        const nextEventProgress = {
+          ...(eventProgress || {}),
+          [event.id]: {
+            ...((eventProgress || {})[event.id] || {}),
+            attended: true,
+            visited: true,
+            visitedAt,
+            proofImageUri: imageUri,
+            verifiedByGemini: aiMatch.matched,
+            verifiedByLocation,
+            verificationConfidence: aiMatch.confidence,
+          },
+        };
+
+        // Persist updated event progress immediately so event shows as visited
+        // in `all_places` when saved to Firestore.
         const activePlaceStops = tourStops.map((stop) => stop.place!).filter(Boolean);
         const placesToSave =
           orderedPlacesForSave.length > 0 ? orderedPlacesForSave : activePlaceStops;
@@ -5760,16 +5679,15 @@ const MyTourStart = () => {
         const nextCurrentStopIndex = placesToSave.findIndex(
           (place) => !placeProgress[place.id]?.visited
         );
-        const remainingStops = placesToSave.filter((place) => !placeProgress[place.id]?.visited);
 
         // Check if all places AND events are complete
         const checkRemainingPlaces = activePlaceStops.filter((place) => {
           const progress = placeProgress[place.id];
-          return !(progress?.visited && progress?.verifiedByGemini);
+          return !(progress?.visited && isVerifiedVisit(progress));
         });
         const checkRemainingEvents = (routeDetails?.events || []).filter((event) => {
           const eventProg = nextEventProgress[event.id];
-          return !Boolean((eventProg?.attended && eventProg?.verifiedByGemini) || eventProg?.expired);
+          return !Boolean((eventProg?.attended && isVerifiedVisit(eventProg)) || eventProg?.expired);
         });
         const computedStatus = (checkRemainingPlaces.length === 0 && checkRemainingEvents.length === 0) ? 'completed' : 'active';
 
@@ -5806,6 +5724,19 @@ const MyTourStart = () => {
           setTourId(savedId);
         }
 
+        preserveCurrentActiveLeg();
+        setEventProgress(nextEventProgress);
+        setSelectedEvent(null);
+        setSelectedStop(null);
+        setTourOrigin((prev) => prev || coords);
+        setCurrentLocation(coords);
+        showSuccess('Event Attended', `You checked in at ${event.title}.`);
+        if (savedId) void recordInboxNotification(user?.id, {
+          id: `event-visit:${savedId}:${event.id}`,
+          title: 'Event attended',
+          body: `You checked in at ${event.title}.`,
+        });
+
         // Show completion modal if tour is now complete
         if (computedStatus === 'completed') {
           setRoadSegments([]);
@@ -5821,18 +5752,37 @@ const MyTourStart = () => {
           setIsCompletedTour(true);
           setTourCompletedVisible(true);
         }
-      } catch (err) {
-        console.error('persist after event attendance failed', err);
-      }
 
-      return true;
-    } catch {
-      showError(
-        'Verification Failed',
-        'Unable to verify your location right now.'
-      );
-      return false;
+        return true;
+      } catch {
+        showError(
+          'Verification Failed',
+          'Unable to verify your location right now.'
+        );
+        return false;
+      }
+    };
+
+    if (aiMatch.photoIssue && eventLocationMatched && !ALLOW_ANY_IMAGE_FOR_TESTING) {
+      return offerLocationVerification(eventCoordinate, aiMatch.photoIssue, complete);
     }
+    if (!ALLOW_ANY_IMAGE_FOR_TESTING && (!aiMatch.matched || !eventLocationMatched)) {
+      return {
+        verified: false,
+        retryable: aiMatch.retryable,
+        reason: aiMatch.reason || getVerificationFailureMessage(
+          event.title,
+          aiMatch.matched,
+          eventLocationMatched,
+          Boolean(captureCoordinates),
+        ),
+      } satisfies VerificationFailure;
+    }
+
+    const coords = ALLOW_ANY_IMAGE_FOR_TESTING
+      ? currentLocation || eventCoordinate
+      : captureCoordinates;
+    return coords ? complete(coords, false) : false;
   };
 
   const handleVisitVerification = async (imageUri: string) => {
@@ -5840,7 +5790,8 @@ const MyTourStart = () => {
       return handleEventVerification(imageUri);
     }
 
-    if (!selectedStop?.place) {
+    const place = selectedStop?.place;
+    if (!selectedStop || !place) {
       return false;
     }
 
@@ -5863,7 +5814,7 @@ const MyTourStart = () => {
       } satisfies VerificationFailure;
     }
 
-    const placeMeta = selectedStop.place as any;
+    const placeMeta = place as any;
     const captureDistanceMeters = captureCoordinates
       ? distanceMetersBetween(captureCoordinates, selectedStop.coordinate)
       : undefined;
@@ -5877,13 +5828,13 @@ const MyTourStart = () => {
     if (!ALLOW_ANY_IMAGE_FOR_TESTING && captureDistanceMeters !== undefined && captureDistanceMeters > VISIT_DISTANCE_THRESHOLD_METERS) {
       return {
         verified: false,
-        reason: `You must be within 100 meters of ${selectedStop.place.name} to verify this location.`,
+        reason: `You must be within 100 meters of ${place.name} to verify this location.`,
       } satisfies VerificationFailure;
     }
     const aiMatch = await verifyPlaceImageMatch({
-      title: selectedStop.place.name,
-      location: selectedStop.place.address || selectedStop.place.city_name || selectedStop.place.country,
-      imageUrl: selectedStop.place.imageUrl || placeMeta.image || placeMeta.coverImage || '',
+      title: place.name,
+      location: place.address || place.city_name || place.country,
+      imageUrl: place.imageUrl || placeMeta.image || placeMeta.coverImage || '',
       targetCoordinates: selectedStop.coordinate,
       captureCoordinates: captureCoordinates || undefined,
       captureDistanceMeters,
@@ -5896,12 +5847,130 @@ const MyTourStart = () => {
       captureDistanceMeters <= VISIT_DISTANCE_THRESHOLD_METERS,
     );
 
+    const complete = async (coords: Coord, verifiedByLocation: boolean) => {
+      try {
+        // Gate confirmation by the SAME ordering used everywhere else
+        // (optimized road-distance order). Straight-line nearest gives a
+        // different answer in cities and confuses the user — e.g. the beep
+        // fires at Urdu Bazar but a straight-line check insists Mall Road
+        // is "nearer" because km distance is smaller.
+        const expectedNextStop = orderedRemainingStops[0];
+
+        if (expectedNextStop && expectedNextStop.id !== selectedStop.id) {
+          showInfo(
+            'Next Stop First',
+            `Please confirm your next stop in route order first: ${expectedNextStop.title}.`
+          );
+          return false;
+        }
+
+        const visitedAt = new Date().toISOString();
+        const pointsEarned = Number(place.points || 10);
+        const nextProgress = {
+          ...placeProgress,
+          [selectedStop.id]: {
+            ...placeProgress[selectedStop.id],
+            visited: true,
+            visitedAt,
+            proofImageUri: imageUri,
+            pointsEarned,
+            verifiedByGemini: aiMatch.matched,
+            verifiedByLocation,
+            verificationConfidence: aiMatch.confidence,
+            addedByUser:
+              placeProgress[selectedStop.id]?.addedByUser ||
+              extraPlaceIds.includes(selectedStop.id),
+          },
+        };
+
+        const nextStartedAt = startedAt || new Date().toISOString();
+        let savedTourId: string | null = tourId;
+        const saveStartedAt = Date.now();
+        try {
+          savedTourId = await persistTourIfNeeded(nextProgress, nextStartedAt, undefined, verifiedByLocation);
+        } catch (error) {
+          if (!ALLOW_ANY_IMAGE_FOR_TESTING) {
+            throw error;
+          }
+        } finally {
+          console.log('[MyTourStart] Verified visit save:', {
+            elapsedMs: Date.now() - saveStartedAt,
+          });
+        }
+
+        setTourOrigin((prev) => prev || coords);
+        setCurrentLocation(coords);
+        preserveCurrentActiveLeg();
+        setPlaceProgress(nextProgress);
+        setTourStarted(true);
+        setStartedAt(nextStartedAt);
+
+        if (savedTourId) void recordInboxNotification(user?.id, {
+          id: `place-visit:${savedTourId}:${place.id}`,
+          title: 'Visit completed',
+          body: `You verified your visit to ${place.name}.`,
+        });
+
+        if (user?.id && savedTourId && pointsEarned > 0) {
+          // The tour visit is already saved. Points are independent bookkeeping;
+          // do not leave the confirmation spinner up for a second network write.
+          addUserVisitPoints({
+            userId: user.id,
+            tourId: savedTourId,
+            placeId: place.id,
+            pointsToAdd: pointsEarned,
+          }).then(() => {
+            dispatch(setUserPoints((user.points || 0) + pointsEarned));
+          }).catch((err) => {
+            console.warn('[MyTourStart] failed to add visit points', err);
+          });
+        }
+        // Check if all places and events are now complete with the updated progress
+        // A better approach: recalculate what remaining stops would be with the new progress
+        const checkRemainingStops = tourStops.filter((stop) => {
+          const progress = nextProgress[stop.id];
+          return !(progress?.visited && isVerifiedVisit(progress));
+        });
+        const checkRemainingEvents = (routeDetails?.events || []).filter((event) => {
+          const eventProg = eventProgress[event.id];
+          return !Boolean((eventProg?.attended && isVerifiedVisit(eventProg)) || eventProg?.expired);
+        });
+        const allDone = checkRemainingStops.length === 0 && checkRemainingEvents.length === 0;
+
+        if (allDone) {
+          setRoadSegments([]);
+          setAirSegments([]);
+          setAccessSegmentsByLeg([]);
+          setRouteLegMetrics([]);
+          roadSegmentsRef.current = [];
+          airSegmentsRef.current = [];
+          accessSegmentsByLegRef.current = [];
+          routeLegMetricsRef.current = [];
+          setTourStarted(false);
+          setTourActionVisible(false);
+          setIsCompletedTour(true);
+          setTourCompletedVisible(true);
+        }
+
+        return true;
+      } catch {
+        showError(
+          'Verification Failed',
+          'Unable to verify your location right now.'
+        );
+        return false;
+      }
+    };
+
+    if (aiMatch.photoIssue && placeLocationMatched && !ALLOW_ANY_IMAGE_FOR_TESTING) {
+      return offerLocationVerification(selectedStop.coordinate, aiMatch.photoIssue, complete);
+    }
     if (!ALLOW_ANY_IMAGE_FOR_TESTING && (!aiMatch.matched || !placeLocationMatched)) {
       return {
         verified: false,
         retryable: aiMatch.retryable,
         reason: aiMatch.reason || getVerificationFailureMessage(
-          selectedStop.place.name,
+          place.name,
           aiMatch.matched,
           placeLocationMatched,
           Boolean(captureCoordinates),
@@ -5909,116 +5978,10 @@ const MyTourStart = () => {
       } satisfies VerificationFailure;
     }
 
-    try {
-      const coords = ALLOW_ANY_IMAGE_FOR_TESTING
-        ? currentLocation || selectedStop.coordinate
-        : captureCoordinates;
-
-      // Gate confirmation by the SAME ordering used everywhere else
-      // (optimized road-distance order). Straight-line nearest gives a
-      // different answer in cities and confuses the user — e.g. the beep
-      // fires at Urdu Bazar but a straight-line check insists Mall Road
-      // is "nearer" because km distance is smaller.
-      const expectedNextStop = orderedRemainingStops[0];
-
-      if (expectedNextStop && expectedNextStop.id !== selectedStop.id) {
-        showInfo(
-          'Next Stop First',
-          `Please confirm your next stop in route order first: ${expectedNextStop.title}.`
-        );
-        return false;
-      }
-
-      if (!coords) return false;
-
-      const visitedAt = new Date().toISOString();
-      const pointsEarned = Number(selectedStop.place.points || 10);
-      const nextProgress = {
-        ...placeProgress,
-        [selectedStop.id]: {
-          ...placeProgress[selectedStop.id],
-          visited: true,
-          visitedAt,
-          proofImageUri: imageUri,
-          pointsEarned,
-          verifiedByGemini: true,
-          verificationConfidence: aiMatch.confidence,
-          addedByUser:
-            placeProgress[selectedStop.id]?.addedByUser ||
-            extraPlaceIds.includes(selectedStop.id),
-        },
-      };
-
-      setTourOrigin((prev) => prev || coords);
-      setCurrentLocation(coords);
-      preserveCurrentActiveLeg();
-      setPlaceProgress(nextProgress);
-      setTourStarted(true);
-      const nextStartedAt = startedAt || new Date().toISOString();
-      setStartedAt(nextStartedAt);
-      let savedTourId: string | null = tourId;
-      const saveStartedAt = Date.now();
-      try {
-        savedTourId = await persistTourIfNeeded(nextProgress, nextStartedAt);
-      } catch (error) {
-        if (!ALLOW_ANY_IMAGE_FOR_TESTING) {
-          throw error;
-        }
-      } finally {
-        console.log('[MyTourStart] Verified visit save:', {
-          elapsedMs: Date.now() - saveStartedAt,
-        });
-      }
-
-      if (user?.id && savedTourId && pointsEarned > 0) {
-        // The tour visit is already saved. Points are independent bookkeeping;
-        // do not leave the confirmation spinner up for a second network write.
-        addUserVisitPoints({
-          userId: user.id,
-          tourId: savedTourId,
-          placeId: selectedStop.place.id,
-          pointsToAdd: pointsEarned,
-        }).then(() => {
-          dispatch(setUserPoints((user.points || 0) + pointsEarned));
-        }).catch((err) => {
-          console.warn('[MyTourStart] failed to add visit points', err);
-        });
-      }
-      // Check if all places and events are now complete with the updated progress
-      // A better approach: recalculate what remaining stops would be with the new progress
-      const checkRemainingStops = tourStops.filter((stop) => {
-        const progress = nextProgress[stop.id];
-        return !(progress?.visited && progress?.verifiedByGemini);
-      });
-      const checkRemainingEvents = (routeDetails?.events || []).filter((event) => {
-        const eventProg = eventProgress[event.id];
-        return !Boolean((eventProg?.attended && eventProg?.verifiedByGemini) || eventProg?.expired);
-      });
-      const allDone = checkRemainingStops.length === 0 && checkRemainingEvents.length === 0;
-
-      if (allDone) {
-        setRoadSegments([]);
-        setAirSegments([]);
-        setAccessSegmentsByLeg([]);
-        setRouteLegMetrics([]);
-        roadSegmentsRef.current = [];
-        airSegmentsRef.current = [];
-        accessSegmentsByLegRef.current = [];
-        routeLegMetricsRef.current = [];
-        setTourStarted(false);
-        setTourActionVisible(false);
-        setIsCompletedTour(true);
-        setTourCompletedVisible(true);
-      }
-
-      return true;
-    } catch {
-      showError(
-        'Verification Failed',
-        'Unable to verify your location right now.'
-      );
-      return false;
-    }
+    const coords = ALLOW_ANY_IMAGE_FOR_TESTING
+      ? currentLocation || selectedStop.coordinate
+      : captureCoordinates;
+    return coords ? complete(coords, false) : false;
   };
 
   const centerCoordinate = useMemo<[number, number]>(() => {
@@ -6051,9 +6014,15 @@ const MyTourStart = () => {
   }
   return (
     <View style={styles.container}>
-      <TopHeader title="My Tour" />
+      <TopHeader title="My Tour" onBack={isCompletedTour ? navigation.goBack : undefined} />
       <View style={styles.background}>
-        <View style={styles.mapContainer}>
+        <View
+          style={styles.mapContainer}
+          onLayout={({ nativeEvent: { layout: { width, height } } }) => {
+            setMapSize(previous => previous.width === width && previous.height === height
+              ? previous : { width, height });
+          }}
+        >
           {Config.MAPBOX_TOKEN && mapReady ? (
             <Mapbox.MapView
               ref={mapRef}
@@ -6081,16 +6050,14 @@ const MyTourStart = () => {
               onMapLoadingError={() => {
                 console.warn('[MyTourStart] Mapbox loading error');
               }}
-              onCameraChanged={(state: any) => {
-                // Programmatic camera moves are not user gestures. The old
-                // deprecated region callback classified Android animations
-                // as interaction and silently disabled follow mode.
-                if (
-                  !tourStarted &&
-                  state?.gestures?.isGestureActive &&
-                  followMode === 'follow'
-                ) {
+              onCameraChanged={(state) => {
+                if (state.gestures.isGestureActive && followMode === 'follow') {
                   setFollowMode('free');
+                }
+                if (state.gestures.isGestureActive || followMode === 'free') {
+                  const heading = state.properties.heading;
+                  setBrowseHeading(previous =>
+                    headingDifferenceDegrees(previous, heading) >= 1 ? heading : previous);
                 }
                 if (selectedStop) {
                   updateSelectedStopPosition(selectedStop).catch(() => { });
@@ -6107,10 +6074,6 @@ const MyTourStart = () => {
                 // jump while a car is stopped. The controlled camera effect
                 // follows the validated `currentLocation` instead.
                 followUserLocation={false}
-                followUserMode={Mapbox.UserTrackingMode.FollowWithHeading}
-                followZoomLevel={zoomLevel}
-                followPitch={NAVIGATION_CAMERA_PITCH}
-                followPadding={navigationCameraPadding}
                 defaultSettings={{
                   centerCoordinate,
                   zoomLevel: 12.6,
@@ -6125,45 +6088,38 @@ const MyTourStart = () => {
                 <Mapbox.UserLocation visible={false} onUpdate={handleIOSMapLocation} />
               )}
 
-              {completedAccessConnectorDots.features.length > 0 && (
+              {(!isCompletedTour || completedRouteStatus === 'ready') && completedAccessConnectorDots.features.length > 0 && (
                 <Mapbox.ShapeSource id="completedAccessRouteDots" shape={completedAccessConnectorDots}>
                   <Mapbox.CircleLayer id="completedAccessRouteDotsLayer" style={accessConnectorDotLayerStyle} />
                 </Mapbox.ShapeSource>
               )}
 
-              {completedApproachRouteLine.features.length > 0 && (
-                <Mapbox.ShapeSource id="completedApproachRouteLine" shape={completedApproachRouteLine}>
-                  <Mapbox.LineLayer id="completedApproachRouteLineLayer" style={completedRouteLineLayerStyle} />
-                </Mapbox.ShapeSource>
-              )}
-
-              {completedApproachAccessConnectorDots.features.length > 0 && (
-                <Mapbox.ShapeSource id="completedApproachAccessRouteDots" shape={completedApproachAccessConnectorDots}>
-                  <Mapbox.CircleLayer id="completedApproachAccessRouteDotsLayer" style={accessConnectorDotLayerStyle} />
-                </Mapbox.ShapeSource>
-              )}
-
-              {accessConnectorDots.features.length > 0 && (
+              {!isCompletedTour && accessConnectorDots.features.length > 0 && (
                 <Mapbox.ShapeSource key={`access-route-${routeGeometryVersion}`} id="tourAccessRouteDots" shape={accessConnectorDots}>
                   <Mapbox.CircleLayer id="tourAccessRouteDotsLayer" style={accessConnectorDotLayerStyle} />
                 </Mapbox.ShapeSource>
               )}
 
-              {routeLine.features.length > 0 && (
+              {!isCompletedTour && routeLine.features.length > 0 && (
                 <Mapbox.ShapeSource
                   key={`future-route-${routeGeometryVersion}`}
                   id="tourRouteLine"
                   shape={routeLine}
                 >
-                  <Mapbox.LineLayer id="tourRouteLineLayer" style={
-                    (tourStarted || hasVisitedProgress)
-                      ? futureRouteLineLayerStyle
-                      : routeLineLayerStyle
-                  } />
+                  <Mapbox.LineLayer
+                    id="tourRouteLineLayer"
+                    filter={['!', ['has', 'approximate']]}
+                    style={activeRouteLine.features.length ? laterRouteOutlineStyle : pendingRouteLineLayerStyle}
+                  />
+                  <Mapbox.LineLayer
+                    id="approximateTourRouteLineLayer"
+                    filter={['has', 'approximate']}
+                    style={activeRouteLine.features.length ? laterApproximateRouteStyle : approximateRouteLineLayerStyle}
+                  />
                 </Mapbox.ShapeSource>
               )}
 
-              {activeRouteLine.features.length > 0 && (
+              {!isCompletedTour && activeRouteLine.features.length > 0 && (
                 <Mapbox.ShapeSource
                   key={`active-route-${routeGeometryVersion}`}
                   id="activePendingRouteLine"
@@ -6171,18 +6127,25 @@ const MyTourStart = () => {
                 >
                   <Mapbox.LineLayer
                     id="activePendingRouteLineLayer"
-                    style={{ ...routeLineLayerStyle, lineWidth: 6, lineOpacity: 1 }}
+                    filter={['==', ['get', 'approximate'], false]}
+                    style={activeRouteOutlineStyle}
+                  />
+                  <Mapbox.LineLayer
+                    id="approximateActiveRouteLineLayer"
+                    filter={['==', ['get', 'approximate'], true]}
+                    style={approximateRouteLineLayerStyle}
                   />
                 </Mapbox.ShapeSource>
               )}
 
-              {completedRouteLine.features.length > 0 && (
+              {(!isCompletedTour || completedRouteStatus === 'ready') && completedRouteLine.features.length > 0 && (
                 <Mapbox.ShapeSource id="completedTourRouteLine" shape={completedRouteLine}>
-                  <Mapbox.LineLayer id="completedTourRouteLineLayer" style={completedRouteLineLayerStyle} />
+                  <Mapbox.LineLayer id="completedTourRouteCasing" style={completedRouteCasingStyle} />
+                  <Mapbox.LineLayer id="completedTourRouteLineLayer" style={completedRouteFillStyle} />
                 </Mapbox.ShapeSource>
               )}
 
-              {actualTravelledOffRoadDots.features.length > 0 && (
+              {(!isCompletedTour || completedRouteStatus === 'ready') && actualTravelledOffRoadDots.features.length > 0 && (
                 <Mapbox.ShapeSource id="actualTravelledOffRoadDots" shape={actualTravelledOffRoadDots}>
                   <Mapbox.CircleLayer
                     id="actualTravelledOffRoadDotsLayer"
@@ -6248,15 +6211,12 @@ const MyTourStart = () => {
               })}
 
               {tourStarted
-                ? activeTodayEventStops.map((stop) => {
-                  const isNextPending =
-                    !isStopComplete(stop) && nearestPendingStop?.id === stop.id;
-                  return (
+                ? activeTodayEventStops.filter((stop) => !(tourStarted && nearestPendingStop?.id === stop.id)).map((stop) => (
                     <Mapbox.MarkerView
                       key={`event-${stop.id}`}
                       id={`event-${stop.id}`}
                       coordinate={[...stop.coordinate]}
-                      anchor={{ x: 0.5, y: 1 }}
+                      anchor={{ x: 0.5, y: 0.5 }}
                       allowOverlap
                       allowOverlapWithPuck
                     >
@@ -6267,32 +6227,13 @@ const MyTourStart = () => {
                         onPress={() => handleMarkerPress(stop)}
                         style={styles.markerTapArea}
                       >
-                        {isNextPending ? (
-                          <View style={styles.eventMarkerPulseWrap}>
-                            <PulsingPin />
-                            <View
-                              style={[
-                                styles.eventMarkerOnPulse,
-                                eventMarkerColors(stop.event!),
-                              ]}
-                            >
-                              <EventMarkerIcon event={stop.event!} size={26} />
-                            </View>
-                          </View>
-                        ) : (
-                          <View
-                            style={[
-                              styles.eventMarker,
-                              eventMarkerColors(stop.event!),
-                            ]}
-                          >
-                            <EventMarkerIcon event={stop.event!} size={28} />
-                          </View>
-                        )}
+                        <MarkerPulse centered color={EVENT_MARKER_COLOR} />
+                        <View style={styles.eventMarker}>
+                          <EventMarkerIcon event={stop.event!} />
+                        </View>
                       </ActionTouchable>
                     </Mapbox.MarkerView>
-                  );
-                })
+                ))
                 : null}
 
               {tourStarted
@@ -6301,7 +6242,7 @@ const MyTourStart = () => {
                     key={`event-expired-${stop.id}`}
                     id={`event-expired-${stop.id}`}
                     coordinate={[...stop.coordinate]}
-                    anchor={{ x: 0.5, y: 1 }}
+                    anchor={{ x: 0.5, y: 0.5 }}
                     allowOverlap
                     allowOverlapWithPuck
                   >
@@ -6312,8 +6253,9 @@ const MyTourStart = () => {
                       onPress={() => handleMarkerPress(stop)}
                       style={styles.markerTapArea}
                     >
-                      <View style={styles.eventMarkerExpired}>
-                        <EventMarkerIcon event={stop.event!} size={26} />
+                      <MarkerPulse centered color="#EAB308" />
+                      <View style={styles.eventMarker}>
+                        <EventMarkerIcon event={stop.event!} />
                       </View>
                     </ActionTouchable>
                   </Mapbox.MarkerView>
@@ -6326,7 +6268,7 @@ const MyTourStart = () => {
                     key={`event-completed-${stop.id}`}
                     id={`event-completed-${stop.id}`}
                     coordinate={[...stop.coordinate]}
-                    anchor={{ x: 0.5, y: 1 }}
+                    anchor={{ x: 0.5, y: 0.5 }}
                     allowOverlap
                     allowOverlapWithPuck
                   >
@@ -6337,8 +6279,9 @@ const MyTourStart = () => {
                       onPress={() => handleMarkerPress(stop)}
                       style={styles.markerTapArea}
                     >
-                      <View style={styles.eventMarkerCompleted}>
-                        <EventMarkerIcon event={stop.event!} size={26} />
+                      <MarkerPulse centered color="#9AA3AF" />
+                      <View style={styles.eventMarker}>
+                        <EventMarkerIcon event={stop.event!} />
                       </View>
                     </ActionTouchable>
                   </Mapbox.MarkerView>
@@ -6349,7 +6292,7 @@ const MyTourStart = () => {
                 <Mapbox.MarkerView
                   id="currentUserLocationMarker"
                   coordinate={[
-                    ...(displayedUserLocation || currentLocation),
+                    ...(snappedUserLocation || (tourStarted ? currentLocation : displayedUserLocation) || currentLocation),
                   ]}
                   anchor={{ x: 0.5, y: 0.5 }}
                   allowOverlap
@@ -6360,8 +6303,9 @@ const MyTourStart = () => {
                   <UserHeadingMarker
                     rotation={
                       tourStarted && followMode === 'follow'
-                        ? (((deviceHeading ?? userHeading) - userHeading + 360) % 360)
-                        : deviceHeading ?? userHeading
+                        ? ((userHeading - cameraHeading + 360) % 360)
+                        : (((tourStarted ? userHeading : deviceHeading ?? userHeading) -
+                          browseHeading + 360) % 360)
                     }
                   />
                 </Mapbox.MarkerView>
@@ -6371,7 +6315,7 @@ const MyTourStart = () => {
                 <Mapbox.MarkerView
                   id="activeDestinationMarker"
                   coordinate={[...nearestPendingStop.coordinate]}
-                  anchor={{ x: 0.5, y: 1 }}
+                  anchor={{ x: 0.5, y: nearestPendingStop.event ? 0.5 : 1 }}
                   allowOverlap
                   allowOverlapWithPuck
                 >
@@ -6382,7 +6326,14 @@ const MyTourStart = () => {
                     onPress={handleActiveDestinationPress}
                     style={[styles.markerTapArea, styles.activeDestinationMarker]}
                   >
-                    <PulsingPin />
+                    {nearestPendingStop.event ? (
+                      <>
+                        <MarkerPulse centered color={EVENT_MARKER_COLOR} />
+                        <View style={styles.eventMarker}>
+                          <EventMarkerIcon event={nearestPendingStop.event} />
+                        </View>
+                      </>
+                    ) : <PulsingPin />}
                   </ActionTouchable>
                 </Mapbox.MarkerView>
               ) : null}
@@ -6396,6 +6347,24 @@ const MyTourStart = () => {
           )}
         </View>
 
+        {isCompletedTour && completedRouteStatus !== 'ready' && (
+          <View style={styles.locationLoadingOverlay}>
+            {completedRouteStatus === 'loading' ? (
+              <>
+                <ActivityIndicator size="small" color={COLORS.BUTTON_COLOR} />
+                <Text style={styles.locationLoadingText}>Loading completed route…</Text>
+              </>
+            ) : (
+              <ActionTouchable
+                accessibilityRole="button"
+                onPress={() => setCompletedRouteRetry(attempt => attempt + 1)}
+              >
+                <Text style={styles.locationLoadingText}>Could not load the full route. Tap to retry.</Text>
+              </ActionTouchable>
+            )}
+          </View>
+        )}
+
         {tourStarted && locationStatusChecked && !currentLocation && !locationUnavailable ? (
           <View style={styles.locationLoadingOverlay} pointerEvents="none">
             <ActivityIndicator size="small" color={COLORS.BUTTON_COLOR} />
@@ -6405,11 +6374,9 @@ const MyTourStart = () => {
 
         {tourStarted && nearestPendingStop && currentLocation ? (
           <NextStopBanner
-            stopName={
-              nearestPendingStop.kind === 'event'
-                ? `Event · ${nearestPendingStop.title}`
-                : nearestPendingStop.title
-            }
+            compact={compactNavigation}
+            onLayout={({ nativeEvent: { layout } }) => setBannerBottom(layout.y + layout.height)}
+            stopName={nearestPendingStop.title}
             distanceMeters={
               navigationProgress?.nextStopDistanceMeters ??
               distanceMetersBetween(currentLocation, nearestPendingStop.coordinate)
@@ -6419,7 +6386,9 @@ const MyTourStart = () => {
 
         {tourStarted ? (
           <NavigationSummaryCard
-            arrivalTime={navigationProgress?.arrivalTime}
+            compact={compactNavigation}
+            onLayout={({ nativeEvent: { layout } }) => setSummaryHeight(layout.height)}
+            arrivalTime={estimatedArrivalTime}
             remainingDurationSeconds={navigationProgress?.totalDurationSeconds}
             remainingDistanceMeters={navigationProgress?.totalDistanceMeters}
             totalLocations={allStopsForPersistence.length}
@@ -6444,7 +6413,7 @@ const MyTourStart = () => {
         {tourStarted ? (
           <RecenterButton
             active={followMode === 'free'}
-            bottomOffset={NAVIGATION_SUMMARY_HEIGHT + safeAreaInsets.bottom + 16}
+            bottomOffset={summaryBottom + 12}
             onPress={handleNavigationRecenter}
           />
         ) : null}
@@ -6588,18 +6557,7 @@ const MyTourStart = () => {
           </ActionTouchable>
         )}
 
-        {isCompletedTour ? (
-          <View style={styles.rowButtons}>
-            <ActionTouchable
-              style={[styles.startTourBtn, styles.startTourBtnStarted]}
-              disabled
-            >
-              <Text style={[styles.btnText, { color: COLORS.WHITE }]}>
-                Tour Completed
-              </Text>
-            </ActionTouchable>
-          </View>
-        ) : !tourStarted ? (
+        {!isCompletedTour && !tourStarted ? (
           <View style={styles.rowButtons}>
             <ActionTouchable
               style={[
@@ -6937,6 +6895,8 @@ const styles = StyleSheet.create({
     elevation: 2000,
   },
   eventMarker: {
+    backgroundColor: EVENT_MARKER_COLOR,
+    shadowColor: '#9A460E',
     width: 44,
     height: 44,
     borderRadius: 22,
@@ -6948,54 +6908,6 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.35,
     shadowRadius: 6,
     elevation: 8,
-  },
-  eventMarkerPulseWrap: {
-    width: 70,
-    height: 70,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  eventMarkerOnPulse: {
-    position: 'absolute',
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: COLORS.BUTTON_COLOR,
-    borderWidth: 3,
-    borderColor: '#FFFFFF',
-    alignItems: 'center',
-    justifyContent: 'center',
-    elevation: 10,
-  },
-  eventMarkerExpired: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: '#EAB308',
-    borderWidth: 3,
-    borderColor: '#FFFFFF',
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.22,
-    shadowRadius: 6,
-    elevation: 6,
-  },
-  eventMarkerCompleted: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: '#9AA3AF',
-    borderWidth: 3,
-    borderColor: '#FFFFFF',
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.22,
-    shadowRadius: 6,
-    elevation: 6,
   },
   todayEventBanner: {
     position: 'absolute',
@@ -7248,9 +7160,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 10,
-  },
-  startTourBtnStarted: {
-    opacity: 0.95,
   },
   actionOverlay: {
     ...StyleSheet.absoluteFill,

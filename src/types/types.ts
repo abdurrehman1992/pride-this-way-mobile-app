@@ -15,7 +15,7 @@ export type MyTourStackParamList = {
     cityLabel: string;
     recommendations: any[];
     selectedTagIds?: string[];
-    hasUnsavedChanges?: boolean;
+    discardToTab?: Exclude<keyof TabParamList, 'MyTours' | 'Profile'>;
     addedPlaceId?: string;
     addedPlaceIds?: string[];
     timestamp?: number;
@@ -100,6 +100,7 @@ export type RewardsStackParamList = {
 export type AppStackParamList = {
   Tabs: undefined;
   Main: undefined,
+  Notifications: undefined;
 };
 export type TabParamList = {
   Favorites: undefined;

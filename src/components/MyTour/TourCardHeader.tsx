@@ -51,8 +51,29 @@ export default function TourCardHeader({
           <Text style={styles.tourTitle}>{title}</Text>
 
           <View style={styles.iconRow}>
+            <ActionTouchable
+              style={styles.topIcons}
+              accessibilityRole="button"
+              accessibilityLabel={
+                favorite
+                  ? 'Remove tour from favorites'
+                  : 'Add tour to favorites'
+              }
+              onPress={onFavorite}
+            >
+              {favorite ? (
+                <RedHeartIcon width={14} height={12} />
+              ) : (
+                <HeartIcon width={14} height={12} />
+              )}
+            </ActionTouchable>
             {onDelete && (
-              <ActionTouchable style={styles.topIcons} onPress={onDelete}>
+              <ActionTouchable
+                style={styles.topIcons}
+                accessibilityRole="button"
+                accessibilityLabel="Delete tour"
+                onPress={onDelete}
+              >
                 <IconDelete width={15} height={15} />
               </ActionTouchable>
             )}
@@ -108,24 +129,6 @@ export default function TourCardHeader({
         </View>
 
         <View style={styles.cardActionRow}>
-          <View style={styles.cardMetaActions}>
-            <ActionTouchable
-              style={styles.cardFavoriteBtn}
-              accessibilityRole="button"
-              accessibilityLabel={
-                favorite
-                  ? 'Remove tour from favorites'
-                  : 'Add tour to favorites'
-              }
-              onPress={onFavorite}
-            >
-              {favorite ? (
-                <RedHeartIcon width={14} height={12} />
-              ) : (
-                <HeartIcon width={14} height={12} />
-              )}
-            </ActionTouchable>
-          </View>
           {onOpen && openLabel ? (
             <ActionTouchable style={styles.cardStartBtn} onPress={onOpen}>
               <Text style={styles.cardStartBtnText}>{openLabel}</Text>
@@ -212,26 +215,7 @@ export const tourCardStyles = StyleSheet.create({
     color: COLORS.TEXT_GREEN,
   },
   cardActionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-  },
-  cardMetaActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    flexShrink: 1,
-  },
-  cardFavoriteBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    borderWidth: 1,
-    borderColor: '#E3E3E3',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: COLORS.WHITE,
+    alignItems: 'flex-end',
   },
   actionRow: {
     marginTop: 10,

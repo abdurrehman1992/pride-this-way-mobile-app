@@ -47,6 +47,8 @@ const TOURS_COLLECTION = 'tours';
 const USERS_COLLECTION = 'users';
 const LOCATIONS_SUBCOLLECTION = 'locations';
 const FCM_TOKENS_FIELD = 'fcmTokens';
+const TRACKING_NOTIFICATIONS_FIELD = 'trackingNotifications';
+const MAX_TRACKING_NOTIFICATIONS = 30;
 const ALERT_TYPE = 'tour_tracking_unavailable';
 // States in which the app is expected to keep sending heartbeats.
 const LIVE_STATES = ['tracking', 'location_off'];
@@ -62,8 +64,12 @@ const db = getFirestore();
 type TrackingAlert = {
   tourId: string;
   userId: string;
-  title: string;
-  previousState: string;
+  notification: {
+    id: string;
+    title: string;
+    body: string;
+    createdAt: number;
+  };
 };
 
 const toMillis = (value: unknown): number | null =>
@@ -110,14 +116,34 @@ const markTrackingUnavailable = (
       update['tracking.lastAlertAt'] = FieldValue.serverTimestamp();
       update['tracking.alertCount'] = FieldValue.increment(1);
     }
-    tx.update(ref, update);
+    if (!shouldAlert || typeof tour.user_id !== 'string' || !tour.user_id) {
+      tx.update(ref, update);
+      return null;
+    }
 
-    if (!shouldAlert || typeof tour.user_id !== 'string' || !tour.user_id) return null;
+    const userRef = db.collection(USERS_COLLECTION).doc(tour.user_id);
+    const userSnapshot = await tx.get(userRef);
+    const tourName = typeof tour.title === 'string' && tour.title ? `"${tour.title}"` : 'your tour';
+    const notification = {
+      id: `${ref.id}-${now}`,
+      title: 'Location tracking appears to have stopped',
+      body: tracking.state === 'location_off'
+        ? `Location seems to be turned off for ${tourName}. Turn it on and reopen Pride This Way to continue.`
+        : `We haven't received your location for ${tourName} in a few minutes. Please reopen Pride This Way to check your tour.`,
+      createdAt: now,
+    };
+    if (userSnapshot.exists) {
+      const stored = userSnapshot.get(TRACKING_NOTIFICATIONS_FIELD);
+      const history = Array.isArray(stored) ? stored : [];
+      tx.update(userRef, {
+        [TRACKING_NOTIFICATIONS_FIELD]: [notification, ...history].slice(0, MAX_TRACKING_NOTIFICATIONS),
+      });
+    }
+    tx.update(ref, update);
     return {
       tourId: ref.id,
       userId: tour.user_id,
-      title: typeof tour.title === 'string' ? tour.title : '',
-      previousState: tracking.state,
+      notification,
     };
   });
 
@@ -136,21 +162,21 @@ const sendTrackingAlert = async (alert: TrackingAlert) => {
     return;
   }
 
-  const tourName = alert.title ? `"${alert.title}"` : 'your tour';
-  const body =
-    alert.previousState === 'location_off'
-      ? `Location seems to be turned off for ${tourName}. Turn it on and reopen Pride This Way to continue.`
-      : `We haven't received your location for ${tourName} in a few minutes. Please reopen Pride This Way to check your tour.`;
   // Replaces an earlier alert for the same tour instead of stacking.
   const tag = `tour-tracking-${alert.tourId}`;
 
   const response = await getMessaging().sendEachForMulticast({
     tokens,
     notification: {
-      title: 'Location tracking appears to have stopped',
-      body,
+      title: alert.notification.title,
+      body: alert.notification.body,
     },
-    data: { type: ALERT_TYPE, tourId: alert.tourId },
+    data: {
+      type: ALERT_TYPE,
+      tourId: alert.tourId,
+      userId: alert.userId,
+      notificationId: alert.notification.id,
+    },
     android: {
       priority: 'high',
       ttl: ALERT_TTL_MS,
@@ -221,3 +247,5 @@ export const deleteTourLocationHistory = onDocumentDeleted(
     );
   }
 );
+
+export { googleNearbyPlaces } from "./googlePlaces";

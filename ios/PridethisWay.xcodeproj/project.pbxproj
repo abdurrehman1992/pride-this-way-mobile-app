@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		DAF0296CE7084F1381210002 /* TourExit.wav in Resources */ = {isa = PBXBuildFile; fileRef = DAF0296CE7084F1381200002 /* TourExit.wav */; };
+		DAF0296CE7084F1381210001 /* TourLocalNotificationBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = DAF0296CE7084F1381200001 /* TourLocalNotificationBridge.m */; };
 		0BC61CCE8876BA39A9321327 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 13B07FB81A68108700A75B9A /* PrivacyInfo.xcprivacy */; };
 		13B07FBF1A68108700A75B9A /* Images.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 13B07FB51A68108700A75B9A /* Images.xcassets */; };
 		274B5ADE4A1046089D8E4923 /* PlusJakartaSans-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 77E1663C630D4089967BF8DB /* PlusJakartaSans-Regular.ttf */; };
@@ -27,6 +29,8 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		DAF0296CE7084F1381200002 /* TourExit.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; name = TourExit.wav; path = PridethisWay/TourExit.wav; sourceTree = "<group>"; };
+		DAF0296CE7084F1381200001 /* TourLocalNotificationBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = TourLocalNotificationBridge.m; path = PridethisWay/TourLocalNotificationBridge.m; sourceTree = "<group>"; };
 		13B07F961A680F5B00A75B9A /* PridethisWay.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PridethisWay.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		13B07FB51A68108700A75B9A /* Images.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Images.xcassets; path = PridethisWay/Images.xcassets; sourceTree = "<group>"; };
 		13B07FB61A68108700A75B9A /* Info.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; name = Info.plist; path = PridethisWay/Info.plist; sourceTree = "<group>"; };
@@ -70,6 +74,8 @@
 				13B07FB51A68108700A75B9A /* Images.xcassets */,
 				761780EC2CA45674006654EE /* AppDelegate.swift */,
 				9A4D4A6C2B6B4A1E9E1D7F01 /* TourLocalNotification.swift */,
+				DAF0296CE7084F1381200002 /* TourExit.wav */,
+				DAF0296CE7084F1381200001 /* TourLocalNotificationBridge.m */,
 				13B07FB61A68108700A75B9A /* Info.plist */,
 				81AB9BB72411601600AC10FF /* LaunchScreen.storyboard */,
 				13B07FB81A68108700A75B9A /* PrivacyInfo.xcprivacy */,
@@ -204,6 +210,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				81AB9BB82411601600AC10FF /* LaunchScreen.storyboard in Resources */,
+				DAF0296CE7084F1381210002 /* TourExit.wav in Resources */,
 				13B07FBF1A68108700A75B9A /* Images.xcassets in Resources */,
 				0BC61CCE8876BA39A9321327 /* PrivacyInfo.xcprivacy in Resources */,
 				DD6093657AFB4296ACE6F144 /* Poppins-SemiBold.ttf in Resources */,
@@ -317,6 +324,7 @@
 			files = (
 				761780ED2CA45674006654EE /* AppDelegate.swift in Sources */,
 				9A4D4A6D2B6B4A1E9E1D7F01 /* TourLocalNotification.swift in Sources */,
+				DAF0296CE7084F1381210001 /* TourLocalNotificationBridge.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

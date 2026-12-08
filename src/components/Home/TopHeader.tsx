@@ -7,21 +7,23 @@ import {
   TouchableOpacity
 } from "react-native";
 
-import { MenuIcon, Notification } from "../../constants/icons";
+import { DetailsBackIcon, MenuIcon, Notification } from "../../constants/icons";
 import { COLORS } from "../../constants/colors";
 import { FONT_FAMILY, FONT_SIZE } from "../../constants/fonts";
 import { BgFrame } from "../../constants/images";
 
 import {
+  CommonActions,
   DrawerActions,
   useNavigation,
 } from "@react-navigation/native";
 
 interface Props {
   title: string;
+  onBack?: () => void;
 }
 
-const TopHeader: React.FC<Props> = ({ title }) => {
+const TopHeader: React.FC<Props> = ({ title, onBack }) => {
   const navigation = useNavigation();
 
   const openDrawer = () => {
@@ -38,16 +40,23 @@ const TopHeader: React.FC<Props> = ({ title }) => {
         <View style={styles.headerRow}>
           <TouchableOpacity
             activeOpacity={0.7}
-            onPress={openDrawer}
+            accessibilityRole="button"
+            accessibilityLabel={onBack ? "Back" : "Open menu"}
+            onPress={onBack || openDrawer}
           >
-            <MenuIcon width={33.75} height={33.75} />
+            {onBack ? <DetailsBackIcon width={33.75} height={33.75} /> : <MenuIcon width={33.75} height={33.75} />}
           </TouchableOpacity>
 
           <Text style={styles.title}>{title}</Text>
 
-          <View style={styles.notificationBtn}>
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel="Notifications"
+            style={styles.notificationBtn}
+            onPress={() => navigation.dispatch(CommonActions.navigate("Notifications"))}
+          >
             <Notification width={19.5} height={20.58} />
-          </View>
+          </TouchableOpacity>
         </View>
       </ImageBackground>
     </>

@@ -112,6 +112,14 @@ export const showDestinationReadyNotification = async (title: string): Promise<v
     .catch(() => undefined);
 };
 
+export const showMissedStopNotification = async (title: string, body: string): Promise<void> => {
+  if (Platform.OS === 'android') {
+    await nativeModule?.showMissedStopAlert?.(title, body).catch(() => undefined);
+  } else if (Platform.OS === 'ios') {
+    await localNotificationModule?.showMissedStop?.(title, body).catch(() => undefined);
+  }
+};
+
 export const getNativeTourLocationStatus = async (): Promise<NativeLocationStatus | null> => {
   if (!isNativeTourLocationAvailable) return null;
   try {

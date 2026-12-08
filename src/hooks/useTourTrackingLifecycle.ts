@@ -5,6 +5,7 @@ import {
   registerPushToken,
   subscribeToPushTokenRefresh,
   subscribeToTrackingAlerts,
+  subscribeToOpenedNotifications,
 } from '../services/pushNotificationService';
 import {
   handleActiveTourIds,
@@ -38,11 +39,13 @@ export const useTourTrackingLifecycle = (userId?: string) => {
     const unsubscribeAlerts = subscribeToTrackingAlerts((title, body) => {
       showInfo(title || 'Location tracking', body);
     });
+    const unsubscribeOpened = subscribeToOpenedNotifications();
     const unsubscribeActiveTours = subscribeToActiveTourIds(userId, handleActiveTourIds);
 
     return () => {
       unsubscribeTokenRefresh();
       unsubscribeAlerts();
+      unsubscribeOpened();
       unsubscribeActiveTours();
     };
   }, [userId]);

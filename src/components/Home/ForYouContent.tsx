@@ -1,6 +1,6 @@
 import ActionTouchable from "../common/ActionTouchable";
 import LoadingCards from '../common/LoadingCards';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -17,30 +17,33 @@ import LocationModal from '../../components/modals/LocationModal';
 import PreferenceModal from '../../components/modals/PreferenceModal';
 import { COLORS } from '../../constants/colors';
 import { FONT_FAMILY, FONT_SIZE } from '../../constants/fonts';
-import { FilterIcon } from '../../constants/images';
+import { DetailBackground, FilterIcon } from '../../constants/images';
 import {
   getRecommendations,
-  resolvePlaceImageUrl,
   AIRecommendations,
   AIPlace,
-  getLastQuotaExceededTimestamp,
-  clearLastQuotaExceeded,
-  distanceLabelBetween,
   getPlaceOpenStatus,
+  resolveGoogleGroundedImageUrl,
+  sanitizeImageUrl,
 } from '../../services/aiService';
-import { fetchTourTags } from '../../services/myTourService';
 import { buildRecommendationQueryKey } from '../../utils/recommendationQuery';
-import { getCurrentPosition } from '../../utils/location';
+import { searchLocationSuggestions } from '../../services/myTourService';
 
 type Props = {
   location: string;
   prefs: string[];
+  preferenceOptions: string[];
   onReset?: () => void;
 };
 
-const ForYouContent: React.FC<Props> = ({ location, prefs, onReset }) => {
+const RECOMMENDATION_PAGE_SIZE = 8;
+const PHOTO_BATCH_SIZE = 3;
+const LOAD_MORE_PHOTO_WAIT_MS = 1_800;
+
+const ForYouContent: React.FC<Props> = ({ location, prefs, preferenceOptions, onReset }) => {
   const navigation = useNavigation<any>();
-  const [showAll, setShowAll] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(RECOMMENDATION_PAGE_SIZE);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [showAllPlaces, setShowAllPlaces] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [selectedLocation, setSelectedLocation] = useState<string | null>(
@@ -51,126 +54,80 @@ const ForYouContent: React.FC<Props> = ({ location, prefs, onReset }) => {
     location: false,
     preference: false,
   });
-  const prevPrefsRef = useRef<string[] | null>(null);
+  const [draftLocation, setDraftLocation] = useState('');
+  const [draftPreferences, setDraftPreferences] = useState<string[]>([]);
   const [data, setData] = useState<AIRecommendations | null>(null);
-  const [allPreferences, setAllPreferences] = useState<string[]>([]);
   const [loading, setLoading] = useState(Boolean(location));
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(false);
   const [errorReason, setErrorReason] = useState('');
-  const [quotaWarning, setQuotaWarning] = useState(false);
   const lastRequestKeyRef = useRef<string | null>(null);
-  const [currentCoordinates, setCurrentCoordinates] = useState<{ latitude: number; longitude: number }>();
+  const loadedQueryKeyRef = useRef<string | null>(null);
+  const pendingQueryKeyRef = useRef<string | null>(null);
+  const requestIdRef = useRef(0);
+  const [placePhotos, setPlacePhotos] = useState<Record<string, string>>({});
+  const photoRequestsRef = useRef(new Map<string, Promise<string | undefined>>());
   const [now, setNow] = useState(() => new Date());
 
   const hasFilters = selectedLocation || selectedPrefs.length > 0;
-
-  useEffect(() => {
-    let mounted = true;
-    getCurrentPosition({ enableHighAccuracy: false, timeout: 10000, maximumAge: 30000 })
-      .then((position) => {
-        if (mounted && position?.coords) {
-          setCurrentCoordinates({
-            latitude: Number(position.coords.latitude),
-            longitude: Number(position.coords.longitude),
-          });
-        }
-      })
-      .catch(() => {});
-    return () => { mounted = false; };
-  }, []);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(new Date()), 60 * 1000);
     return () => clearInterval(timer);
   }, []);
 
-  const loadRecommendations = async (loc: string, p: string[], showLoading = true, force = false) => {
-    if (!loc) {
-      setErrorReason('Please select a city first, then try again.');
-      setError(true);
-      return;
-    }
-    const nextKey = buildRecommendationQueryKey(loc, p);
-    if (!force && nextKey && lastRequestKeyRef.current === nextKey) {
-      return;
-    }
-    lastRequestKeyRef.current = nextKey || null;
+  const loadRecommendations = useCallback(async (loc: string, preferences: string[], force = false) => {
+    const queryKey = buildRecommendationQueryKey(loc, preferences);
+    if (!loc || pendingQueryKeyRef.current === queryKey ||
+      (!force && lastRequestKeyRef.current === queryKey)) return;
 
-    if (showLoading) {
-      setLoading(true);
-    }
+    const requestId = ++requestIdRef.current;
+    lastRequestKeyRef.current = queryKey;
+    pendingQueryKeyRef.current = queryKey;
+    const keepResults = loadedQueryKeyRef.current === queryKey;
+    setLoading(!keepResults);
+    setRefreshing(force);
+    setLoadingMore(false);
     setError(false);
     setErrorReason('');
-    setQuotaWarning(false);
+    if (!keepResults) {
+      loadedQueryKeyRef.current = null;
+      setData(null);
+      setVisibleCount(RECOMMENDATION_PAGE_SIZE);
+      setShowAllPlaces(false);
+    }
+
     try {
-      const result = await getRecommendations(loc, p);
-      // Render Gemini's data immediately. Image lookup is supplementary and
-      // must not block the recommendation cards from appearing.
-      setData(result);
-
-      const hydrateImages = async (items: AIPlace[]) => Promise.all(items.map(async item => {
-        const imageUrl = await resolvePlaceImageUrl(item.title, item.imageKeyword, item.location || loc, item.imageUrl);
-        const wikimediaFallback = await resolvePlaceImageUrl(
-          item.title,
-          item.imageKeyword,
-          item.location || loc,
-          item.imageUrl,
-          true,
-        );
-        const fallbackImageUrl = wikimediaFallback !== imageUrl
-          ? wikimediaFallback
-          : item.imageUrl !== imageUrl ? item.imageUrl : undefined;
-        return {
-          ...item,
-          imageUrl,
-          fallbackImageUrl,
-          gallery: [imageUrl, fallbackImageUrl].filter(Boolean) as string[],
-        };
-      }));
-
-      void Promise.all([
-        hydrateImages(result.placesAroundYou ?? []),
-        hydrateImages(result.recommendedForYou ?? []),
-      ]).then(([placesAround, recommended]) => {
-        // Do not let a slower image request overwrite a newer city/preferences query.
-        if (lastRequestKeyRef.current !== nextKey) return;
-        setData(current => current ? {
-          ...current,
-          placesAroundYou: placesAround,
-          recommendedForYou: recommended,
-        } : current);
-      }).catch(error => {
-        console.warn('[ForYouContent] image hydration failed:', error);
-      });
-      // If the AI call failed due to quota, the service sets a flag we can inspect
-      try {
-        const ts = getLastQuotaExceededTimestamp();
-        if (ts && ts > 0) {
-          setQuotaWarning(true);
-          // clear the flag so subsequent calls are fresh
-          clearLastQuotaExceeded();
-        }
-      } catch (_e) {
-        // ignore
+      const cities = await searchLocationSuggestions(loc);
+      if (requestId !== requestIdRef.current) return;
+      const selectedCity = cities.find(city => city.label.toLowerCase() === loc.trim().toLowerCase())
+        ?? cities[0];
+      const coordinates = selectedCity?.coordinates;
+      if (!coordinates || !Number.isFinite(coordinates[0]) || !Number.isFinite(coordinates[1])) {
+        setErrorReason('Could not find the selected city. Choose a city from the location list and try again.');
+        setError(true);
+        return;
       }
-    } catch (err) {
-      console.warn('[ForYouContent] unexpected error', err);
-      const message = String((err as any)?.message || '').toLowerCase();
-      const reason = message.includes('quota') || message.includes('429')
-        ? 'Gemini is temporarily busy. Please wait a moment and try again.'
-        : message.includes('network') || message.includes('fetch') || message.includes('timeout')
-          ? 'Please check your internet connection and try again.'
-          : 'We could not get recommendations for this city right now. Confirm the city and preferences, then try again.';
-      setErrorReason(reason);
-      // Unlock this query so Retry can always start a new request.
-      if (lastRequestKeyRef.current === nextKey) lastRequestKeyRef.current = null;
+
+      const [longitude, latitude] = coordinates;
+      const result = await getRecommendations(selectedCity.label, preferences, { latitude, longitude });
+      if (requestId === requestIdRef.current) {
+        loadedQueryKeyRef.current = queryKey;
+        if (force) photoRequestsRef.current.clear();
+        setData(result);
+      }
+    } catch (error) {
+      if (requestId !== requestIdRef.current) return;
+      setErrorReason(error instanceof Error ? error.message : 'Could not load nearby places. Please try again.');
       setError(true);
     } finally {
-      if (showLoading) {
+      if (requestId === requestIdRef.current) {
+        pendingQueryKeyRef.current = null;
         setLoading(false);
+        setRefreshing(false);
       }
     }
-  };
+  }, []);
 
   useEffect(() => {
     const nextLocation = location || null;
@@ -183,94 +140,128 @@ const ForYouContent: React.FC<Props> = ({ location, prefs, onReset }) => {
   }, [location, prefs]);
 
   useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const tags = await fetchTourTags();
-        if (!mounted) return;
-        const names = (tags || []).map(t => t.name).filter(Boolean);
-        setAllPreferences(names.length ? names : ['Food', 'Adventure', 'History', 'Shopping']);
-      } catch (err) {
-        // fallback to defaults
-        setAllPreferences(['Food', 'Adventure', 'History', 'Shopping']);
-      }
-    })();
-    return () => { mounted = false; };
-  }, []);
-
-  useEffect(() => {
-    if (!selectedLocation) return;
-    const queryPrefs = [...selectedPrefs].slice().sort();
-    const nextKey = buildRecommendationQueryKey(selectedLocation, queryPrefs);
-    if (lastRequestKeyRef.current === nextKey) return;
-
-    const timer = setTimeout(() => {
-      loadRecommendations(selectedLocation, queryPrefs, true);
-    }, 220);
-
-    return () => clearTimeout(timer);
-  }, [selectedLocation, selectedPrefs]);
+    if (!selectedLocation) {
+      requestIdRef.current += 1;
+      lastRequestKeyRef.current = null;
+      loadedQueryKeyRef.current = null;
+      pendingQueryKeyRef.current = null;
+      setLoading(false);
+      setRefreshing(false);
+      setData(null);
+      setError(false);
+      return;
+    }
+    void loadRecommendations(selectedLocation, selectedPrefs);
+  }, [loadRecommendations, selectedLocation, selectedPrefs]);
 
   const openLocationModal = () => {
+    setDraftLocation(selectedLocation || '');
+    setDraftPreferences(selectedPrefs);
     setModals({ location: true, preference: false });
   };
 
   const closeModals = () => {
-    // If preference modal was open and user cancels/closes it, restore previous prefs
-    if (modals.preference && prevPrefsRef.current) {
-      setSelectedPrefs(prevPrefsRef.current);
-    }
-    prevPrefsRef.current = null;
     setModals({ location: false, preference: false });
   };
 
   const handleLocationNext = (loc: string) => {
-    // snapshot current prefs so Cancel can restore them
-    prevPrefsRef.current = [...selectedPrefs];
-    setSelectedLocation(loc);
+    setDraftLocation(loc);
     setModals({ location: false, preference: true });
   };
 
   const handleApplyPreferences = (newPrefs: string[]) => {
-    const nextPrefs = Array.from(new Set(newPrefs));
-    setSelectedPrefs(nextPrefs);
-    prevPrefsRef.current = null;
+    setSelectedLocation(draftLocation);
+    setSelectedPrefs(Array.from(new Set(newPrefs)));
     closeModals();
   };
 
   const resetFilters = () => {
+    requestIdRef.current += 1;
     setSelectedLocation(null);
     setSelectedPrefs([]);
     setData(null);
-    lastRequestKeyRef.current = null;
     if (onReset) onReset();
   };
 
   const togglePref = (item: string) => {
-    setSelectedPrefs(prev =>
+    setDraftPreferences(prev =>
       prev.includes(item) ? prev.filter(i => i !== item) : [...prev, item],
     );
   };
 
-  const placesAround = data?.placesAroundYou ?? [];
-  const recommended = data?.recommendedForYou ?? [];
-
   const filteredPlaces = useMemo(() => {
-    const q = searchText.toLowerCase();
-    return placesAround.filter(item => item.title.toLowerCase().includes(q));
-  }, [searchText, placesAround]);
+    const query = searchText.toLowerCase();
+    return (data?.placesAroundYou ?? []).filter(item => item.title.toLowerCase().includes(query));
+  }, [data, searchText]);
 
   const filteredRecommended = useMemo(() => {
-    const q = searchText.toLowerCase();
-    return recommended.filter(item => item.title.toLowerCase().includes(q));
-  }, [searchText, recommended]);
+    const query = searchText.toLowerCase();
+    return (data?.recommendedForYou ?? []).filter(item => item.title.toLowerCase().includes(query));
+  }, [data, searchText]);
 
-  const displayedData = showAll
-    ? filteredRecommended
-    : filteredRecommended.slice(0, 2);
-  const displayedPlaces = showAllPlaces
-    ? filteredPlaces
-    : filteredPlaces.slice(0, 2);
+  const displayedData = useMemo(
+    () => filteredRecommended.slice(0, visibleCount),
+    [filteredRecommended, visibleCount],
+  );
+  const displayedPlaces = useMemo(
+    () => showAllPlaces ? filteredPlaces : filteredPlaces.slice(0, RECOMMENDATION_PAGE_SIZE),
+    [filteredPlaces, showAllPlaces],
+  );
+
+  const requestPhoto = useCallback((place: AIPlace) => {
+    const cached = photoRequestsRef.current.get(place.id);
+    if (cached) return cached;
+    const request = resolveGoogleGroundedImageUrl(place.title, place.location);
+    photoRequestsRef.current.set(place.id, request);
+    return request;
+  }, []);
+
+  useEffect(() => {
+    if (!loadingMore) return;
+    let cancelled = false;
+    const nextCount = Math.min(visibleCount + RECOMMENDATION_PAGE_SIZE, filteredRecommended.length);
+    const firstPhotos = filteredRecommended.slice(visibleCount, nextCount)
+      .filter(place => !place.googleMaps && !sanitizeImageUrl(place.imageUrl))
+      .slice(0, PHOTO_BATCH_SIZE);
+
+    const revealPage = () => {
+      if (cancelled) return;
+      cancelled = true;
+      setVisibleCount(nextCount);
+      setLoadingMore(false);
+    };
+    const timer = setTimeout(revealPage, LOAD_MORE_PHOTO_WAIT_MS);
+    void Promise.allSettled(firstPhotos.map(requestPhoto)).then(revealPage);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [filteredRecommended, loadingMore, requestPhoto, visibleCount]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const places = new Map(
+      [...displayedPlaces, ...displayedData].map(place => [place.id, place]),
+    );
+    const missing = [...places.values()].filter(place => !place.googleMaps && !sanitizeImageUrl(place.imageUrl));
+
+    const loadPhotos = async () => {
+      for (let index = 0; index < missing.length && !cancelled; index += PHOTO_BATCH_SIZE) {
+        await Promise.all(missing.slice(index, index + PHOTO_BATCH_SIZE).map(async place => {
+          const url = await requestPhoto(place);
+          if (!cancelled && url) {
+            setPlacePhotos(previous => ({ ...previous, [place.id]: url }));
+          }
+        }));
+      }
+    };
+
+    void loadPhotos();
+    return () => { cancelled = true; };
+  }, [displayedData, displayedPlaces, requestPhoto]);
+
+  const photoFor = (item: AIPlace) => sanitizeImageUrl(item.imageUrl) || placePhotos[item.id];
 
   const renderRecommendedItem = ({ item }: { item: AIPlace }) => (
     <RecommendedForYou
@@ -278,15 +269,18 @@ const ForYouContent: React.FC<Props> = ({ location, prefs, onReset }) => {
       title={item.title}
       description={item.description}
       rating={item.rating}
-      image={item.imageUrl}
-      fallbackImage={item.fallbackImageUrl}
+      distance={[item.googleMaps ? "Google Maps" : item.aiSuggested ? "AI suggestion" : "", item.distance].filter(Boolean).join(" · ")}
+      image={photoFor(item)}
+      fallbackImage={item.fallbackImageUrl || DetailBackground}
+      showFavorite={!item.googleMaps}
       category={item.category || 'Place'}
       originalPlace={(item as any).originalPlace}
       onPress={() =>
         navigation.navigate('RecommendationDetials', {
           item: {
             ...item,
-            image: item.imageUrl,
+            image: photoFor(item),
+            imageUrl: photoFor(item),
           },
         })
       }
@@ -296,16 +290,43 @@ const ForYouContent: React.FC<Props> = ({ location, prefs, onReset }) => {
   return (
     <View style={styles.container}>
       <FlatList
-        data={loading || error ? [] : displayedData}
+        data={displayedData}
         keyExtractor={item => item.id}
-        showsVerticalScrollIndicator={false}
+        style={styles.feed}
+        contentContainerStyle={styles.feedContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator
+        refreshing={refreshing}
+        onRefresh={selectedLocation ? () => loadRecommendations(selectedLocation, selectedPrefs, true) : undefined}
         renderItem={renderRecommendedItem}
+        ListEmptyComponent={!loading && data && filteredPlaces.length === 0 ? (
+          <Text style={styles.errorReasonText}>
+            {searchText ? 'No places match your search.' : `No places found within ${data.radiusKm ?? 20} km in the selected city.`}
+          </Text>
+        ) : null}
+        ListFooterComponent={!loading && displayedData.length < filteredRecommended.length ? (
+          <ActionTouchable
+            style={[styles.headerAction, styles.loadMore]}
+            disabled={loadingMore}
+            showLoader={false}
+            accessibilityLabel={loadingMore ? 'Loading more places' : 'Show more places'}
+            accessibilityState={{ busy: loadingMore }}
+            onPress={() => setLoadingMore(true)}
+          >
+            {loadingMore
+              ? <ActivityIndicator size="small" color={COLORS.BUTTON_COLOR} />
+              : <Text style={styles.seeAllText}>Show more places</Text>}
+          </ActionTouchable>
+        ) : null}
         ListHeaderComponent={
           <>
             <View style={styles.search}>
               <CustomSearchInput
                 value={searchText}
-                onChangeText={(text: string) => setSearchText(text)}
+                onChangeText={(text: string) => {
+                  setLoadingMore(false);
+                  setSearchText(text);
+                }}
                 rightIcon={
                   <ActionTouchable onPress={openLocationModal}>
                     <Image source={FilterIcon} style={styles.filterIcon} />
@@ -363,34 +384,26 @@ const ForYouContent: React.FC<Props> = ({ location, prefs, onReset }) => {
 
             {error && !loading && (
               <View style={styles.errorWrap}>
-                <Text style={styles.errorText}>Couldn’t load recommendations.</Text>
+                <Text style={styles.errorText}>{data ? 'Couldn’t refresh recommendations.' : 'Couldn’t load recommendations.'}</Text>
                 <Text style={styles.errorReasonText}>
                   {errorReason || 'Please check your connection and try again.'}
                 </Text>
                 <ActionTouchable
                   style={styles.retryBtn}
                   disabled={loading}
-                  onPress={() => loadRecommendations(selectedLocation || '', selectedPrefs, true, true)}
+                  onPress={() => loadRecommendations(selectedLocation || '', selectedPrefs, true)}
                 >
                   <Text style={styles.retryText}>Retry</Text>
                 </ActionTouchable>
               </View>
             )}
 
-            {quotaWarning && (
-              <View style={styles.quotaBanner}>
-                <Text style={styles.quotaText}>
-                  AI recommendations currently unavailable — showing fallback suggestions.
-                </Text>
-              </View>
-            )}
-
-            {!loading && !error && (
+            {!loading && Boolean(filteredPlaces.length || filteredRecommended.length) && (
               <>
                 <View>
                   <View style={styles.sectionHeader}>
                     <Text style={styles.sectionHeaderText} numberOfLines={2}>
-                      Places Around You
+                      Places Around You{data?.radiusKm ? ` · ${data.radiusKm} km` : ''}
                     </Text>
                     <ActionTouchable
                       onPress={() => setShowAllPlaces(!showAllPlaces)}
@@ -420,8 +433,10 @@ const ForYouContent: React.FC<Props> = ({ location, prefs, onReset }) => {
                         title={item.title}
                         description={item.description}
                         rating={item.rating}
-                        image={item.imageUrl}
-                        location={item.location || selectedLocation || 'Lahore, Pakistan'}
+                        image={photoFor(item)}
+                        fallbackImage={DetailBackground}
+                        showFavorite={!item.googleMaps}
+                        location={item.googleMaps ? `Google Maps · ${item.distance}` : item.aiSuggested ? `AI suggestion · ${item.distance}` : item.distance || item.location || selectedLocation || ''}
                         time={availability.label}
                         timeColor={statusColor}
                         category={item.category || 'Event'}
@@ -430,13 +445,13 @@ const ForYouContent: React.FC<Props> = ({ location, prefs, onReset }) => {
                           navigation.navigate('RecommendationDetials', {
                             item: {
                               ...item,
-                              image: item.imageUrl,
-                              imageUrl: item.imageUrl,
-                              location: item.location || selectedLocation || 'Lahore, Pakistan',
-                              address: item.address || item.location || selectedLocation || 'Lahore, Pakistan',
+                              image: photoFor(item),
+                              imageUrl: photoFor(item),
+                              location: item.location || selectedLocation || '',
+                              address: item.address || item.location || selectedLocation || '',
                               openText: availability.label,
                               isOpen: availability.isOpen,
-                              distance: distanceLabelBetween(currentCoordinates, item.coordinates),
+                              distance: item.distance,
                             },
                           })
                         }
@@ -449,15 +464,6 @@ const ForYouContent: React.FC<Props> = ({ location, prefs, onReset }) => {
                     <Text style={styles.sectionHeaderText} numberOfLines={2}>
                       Recommended For You
                     </Text>
-                    <ActionTouchable
-                      onPress={() => setShowAll(!showAll)}
-                      style={styles.headerAction}
-                    >
-                      <Text style={[styles.seeAllText, styles.recommendedAction]}>
-                        {showAll ? 'Show Less' : 'See All'}
-                      </Text>
-                    </ActionTouchable>
-
                   </View>
                 </View>
               </>
@@ -469,19 +475,17 @@ const ForYouContent: React.FC<Props> = ({ location, prefs, onReset }) => {
         visible={modals.location}
         onClose={closeModals}
         onNext={handleLocationNext}
-        searchValue={selectedLocation || ''}
-        onSearchChange={(val: string) => setSelectedLocation(val)}
       />
 
       <PreferenceModal
         visible={modals.preference}
-        selectedPrefs={selectedPrefs}
+        preferences={preferenceOptions}
+        selectedPrefs={draftPreferences}
         togglePreference={togglePref}
-        clearAll={() => setSelectedPrefs([])}
+        clearAll={() => setDraftPreferences([])}
         onClose={closeModals}
-        onPrimary={() => handleApplyPreferences(selectedPrefs)}
+        onPrimary={handleApplyPreferences}
         onSecondary={closeModals}
-        preferences={allPreferences}
         mode="forYou"
       />
     </View>
@@ -494,6 +498,17 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: COLORS.BACKGROUND,
+  },
+
+  feed: {
+    flex: 1,
+  },
+  feedContent: {
+    paddingBottom: 32,
+  },
+  loadMore: {
+    alignSelf: 'center',
+    marginVertical: 16,
   },
 
   sectionHeader: {
@@ -525,9 +540,6 @@ const styles = StyleSheet.create({
     fontFamily: FONT_FAMILY.InterTight_Medium,
   },
 
-  recommendedAction: {
-    color: '#EA673F',
-  },
 
   recommendedSection: {
     marginTop: 30,
@@ -640,18 +652,5 @@ const styles = StyleSheet.create({
     color: COLORS.WHITE,
     fontFamily: FONT_FAMILY.InterTight_SemiBold,
     fontSize: FONT_SIZE.TEXT,
-  },
-  quotaBanner: {
-    marginHorizontal: 24,
-    marginBottom: 12,
-    padding: 12,
-    borderRadius: 8,
-    backgroundColor: '#FFF4E5',
-  },
-  quotaText: {
-    color: '#663C00',
-    fontFamily: FONT_FAMILY.InterTight_Regular,
-    fontSize: FONT_SIZE.TEXT,
-    textAlign: 'center',
   },
 });

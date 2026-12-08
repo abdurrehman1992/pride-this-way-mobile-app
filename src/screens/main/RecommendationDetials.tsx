@@ -10,6 +10,7 @@ import {
     ActivityIndicator,
     Share,
     Platform,
+    Linking,
 } from "react-native";
 
 import { BlurView } from "@react-native-community/blur";
@@ -107,7 +108,9 @@ const RecommendationDetials = () => {
         id,
         title = "No Title",
         description = "No Description",
-        rating = "4.5",
+        rating,
+        ratingCount,
+        ratingSource,
         image,
         imageUrl,
         category = "Restaurant",
@@ -117,9 +120,12 @@ const RecommendationDetials = () => {
         highlights = [],
         gallery = [],
         reviews = [],
+        googleMaps,
     } = item;
     const availability = getPlaceOpenStatus(item, now);
-    const actualDistance = distanceLabelBetween(currentCoordinates, item.coordinates);
+    const actualDistance = currentCoordinates && item.coordinates
+        ? `${item.aiSuggested ? "~" : ""}${distanceLabelBetween(currentCoordinates, item.coordinates)}`
+        : item.distance || "Distance unavailable";
 
         const originalPlace = (item as any)?.originalPlace;
 
@@ -138,11 +144,10 @@ const RecommendationDetials = () => {
         return itemData?.imageKeyword || itemData?.gallery?.[0] || itemData?.title || 'travel';
     };
 
-    const rawImageSource = headerImageCandidate || FALLBACK_IMAGE;
+    const rawImageSource = headerImageCandidate || (googleMaps || item.aiSuggested ? "" : FALLBACK_IMAGE);
     const imageSource = sanitizeImageUrl(rawImageSource) || rawImageSource;
     const useLightHeaderControls = Boolean(headerImageCandidate && headerImageLoaded);
 
-    const safeHighlights: string[] = highlights.length ? highlights : ['Scenic views', 'Great local vibes'];
         const safeGallery: string[] = galleryFromOriginal.length
             ? galleryFromOriginal
             : gallery.length
@@ -150,15 +155,6 @@ const RecommendationDetials = () => {
             : typeof imageSource === 'string' && imageSource
             ? [imageSource]
             : [];
-    const safeReviews = reviews.length ? reviews : [
-        {
-            author: 'Local traveler',
-            location: location || 'Local area',
-            rating,
-            comment: description,
-        },
-    ];
-
     const favorite = id ? isFavorite(id) : false;
 
     // Prefetch main image and gallery on mount to improve Android loading
@@ -207,15 +203,24 @@ const RecommendationDetials = () => {
             await removeFromFavorites(id);
             showInfo("Removed", "Removed from favorites");
         } else {
-                await addToFavorites({ id, title, description, rating, image, category, originalPlace: item.originalPlace });
+                await addToFavorites({ id, title, description, rating: rating || '', image, category, originalPlace: item.originalPlace });
             showSuccess("Added", "Added to favorites");
         }
     };
 
+    const openGoogleLink = (url?: string) => {
+        const safeUrl = sanitizeImageUrl(url?.startsWith('//') ? `https:${url}` : url);
+        if (safeUrl) Linking.openURL(safeUrl).catch(() => {});
+    };
+
     const handleShare = async () => {
         try {
+            if (googleMaps) {
+                if (googleMaps.uri) await Share.share({ message: googleMaps.uri });
+                return;
+            }
             await Share.share({
-                message: `${title}\n\n${about || description}\n\nRating: ${rating} ⭐`,
+                message: `${title}\n\n${about || description}\n\n${rating ? `Rating: ${rating} ⭐` : ''}`,
                 title,
             });
         } catch (e) {
@@ -247,7 +252,7 @@ const RecommendationDetials = () => {
                         </ActionTouchable>
 
                         <View style={styles.rightIcons}>
-                            <ActionTouchable onPress={handleFavorite}>
+                            {!googleMaps && <ActionTouchable onPress={handleFavorite}>
                                 {favorite ? (
                                     <DetailsFavoriteIcon height={43} width={43} />
                                 ) : useLightHeaderControls ? (
@@ -255,7 +260,7 @@ const RecommendationDetials = () => {
                                 ) : (
                                     <DetailsFavoriteDarkIcon height={43} width={43} />
                                 )}
-                            </ActionTouchable>
+                            </ActionTouchable>}
 
                             <ActionTouchable onPress={handleShare}>
                                 {useLightHeaderControls ? (
@@ -296,7 +301,7 @@ const RecommendationDetials = () => {
 
                                 <View style={styles.ratingContainer}>
                                     <StarIcon width={16.87} height={16.11} />
-                                    <Text style={styles.ratingText}>{rating}</Text>
+                                    <Text style={styles.ratingText}>{rating ? `${rating}${ratingCount ? ` (${ratingCount})` : ""}` : "Unrated"}</Text>
                                 </View>
                             </View>
 
@@ -333,27 +338,51 @@ const RecommendationDetials = () => {
                 </View>
             </View>
 
+            {googleMaps && (
+                <View style={styles.section}>
+                    <Text
+                        accessibilityRole={googleMaps.uri ? "link" : undefined}
+                        onPress={() => openGoogleLink(googleMaps.uri)}
+                        style={styles.googleAttribution}
+                    >Google Maps</Text>
+                    {(googleMaps.providers || []).map((provider: any, index: number) => (
+                        <Text key={index} onPress={() => openGoogleLink(provider.providerUri)}>
+                            {provider.provider}
+                        </Text>
+                    ))}
+                    {headerImageCandidate && (googleMaps.photoAuthors || []).map((author: any, index: number) => (
+                        <Text key={index} onPress={() => openGoogleLink(author.uri)}>
+                            Photo by {author.displayName}
+                        </Text>
+                    ))}
+                    {headerImageCandidate && googleMaps.photoUri && (
+                        <Text accessibilityRole="link" onPress={() => openGoogleLink(googleMaps.photoUri)}>
+                            View photo on Google Maps
+                        </Text>
+                    )}
+                </View>
+            )}
+
             {/* ================= ABOUT ================= */}
             <View style={styles.section}>
-                <Text style={styles.titleText}>About This Place</Text>
+                <Text style={styles.titleText}>{item.aiSuggested ? "About This Place · AI suggestion" : "About This Place"}</Text>
                 <Text style={styles.descText}>
-                    {about || description}
+                    {about || description || "No description available."}
                 </Text>
             </View>
 
-            {/* ================= FEATURES ================= */}
-            <View style={styles.section}>
+            {highlights.length > 0 && <View style={styles.section}>
                 <Text style={styles.titleText}>What You’ll Love</Text>
 
                 <View style={styles.featuresRow}>
-                    {safeHighlights.slice(0, 2).map((highlight: string, index: number) => (
+                    {highlights.slice(0, 2).map((highlight: string, index: number) => (
                         <View key={`${highlight}-${index}`} style={styles.featureCard}>
                             <RoofTopIcon width={24} height={24} />
                             <Text style={styles.featureText}>{highlight}</Text>
                         </View>
                     ))}
                 </View>
-            </View>
+            </View>}
             <View style={styles.section}>
                 <Text style={styles.galleryTitle}>Gallery</Text>
 
@@ -380,17 +409,27 @@ const RecommendationDetials = () => {
             <View style={styles.section}>
                 <Text style={styles.titleText}>Reviews</Text>
 
+                {ratingSource && (
+                    <Text accessibilityRole="link" onPress={() => openGoogleLink(ratingSource.uri)}>
+                        Rating source · {ratingSource.title}
+                    </Text>
+                )}
+                {googleMaps?.uri && (
+                    <Text accessibilityRole="link" onPress={() => openGoogleLink(googleMaps.uri)}>
+                        See reviews on Google Maps
+                    </Text>
+                )}
+                {!googleMaps && reviews.length === 0 ? <Text style={styles.reviewComment}>No reviews available.</Text> : null}
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.reviewScroll}>
-                    {safeReviews.slice(0, 3).map((review: any, index: number) => (
+                    {reviews.map((review: any, index: number) => (
                         <View key={`${review.author}-${index}`} style={styles.reviewCard}>
                             <View style={styles.starRow}>
-                                {[1, 2, 3, 4, 5].map((s) => (
-                                    <StarIcon key={s} width={14} height={14} />
-                                ))}
+                                <StarIcon width={14} height={14} />
+                                <Text style={styles.userName}>{review.rating} / 5</Text>
                             </View>
 
                             <Text style={styles.reviewComment}>
-                                {review.comment || 'A great experience overall.'}
+                                {review.comment}
                             </Text>
 
                             <View style={styles.userRow}>
@@ -415,6 +454,10 @@ const RecommendationDetials = () => {
 
 export default RecommendationDetials;
 const styles = StyleSheet.create({
+    googleAttribution: {
+        color: COLORS.TEXT_PRIMARY,
+        fontWeight: "600",
+    },
     androidFallback: {
         ...StyleSheet.absoluteFill,
         backgroundColor: "rgba(0,0,0,0.35)", // safe blur replacement

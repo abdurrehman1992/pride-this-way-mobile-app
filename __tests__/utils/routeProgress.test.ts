@@ -2,7 +2,9 @@ import {
   buildLiveRoadGeometry,
   distanceMetersBetween,
   projectPointOnPolyline,
+  snapLocationToRoad,
   splitPolylineAt,
+  updateVisitBoundary,
 } from '../../src/utils/routeProgress';
 
 describe('live road access', () => {
@@ -29,6 +31,20 @@ describe('live road access', () => {
     expect(buildLiveRoadGeometry(road, [0, -0.001]).access[0][1]).toEqual(road[0]);
     expect(buildLiveRoadGeometry(road, [0, 0.011]).access[0][1]).toEqual(road[1]);
     expect(buildLiveRoadGeometry([], [0, 0])).toEqual({ remaining: [], access: [] });
+  });
+});
+
+describe('navigation marker road snapping', () => {
+  const road: [number, number][] = [[0, 0], [0, 0.01]];
+
+  it('aligns a nearby GPS fix within its reported accuracy', () => {
+    expect(snapLocationToRoad([0.0001, 0.002], road, 15)).toEqual([0, 0.002]);
+    expect(snapLocationToRoad([0.0001, 0.002], road, 5)).toBeNull();
+  });
+
+  it('keeps a genuinely off-route fix even if GPS reports low accuracy', () => {
+    expect(snapLocationToRoad([0.0003, 0.002], road, 90)).toBeNull();
+    expect(snapLocationToRoad([0.0001, 0.002], [], 15)).toBeNull();
   });
 });
 
@@ -98,5 +114,27 @@ describe('splitPolylineAt', () => {
     const { completed, remaining } = splitPolylineAt(polyline, projection);
     expect(completed).toEqual([[0, 0]]);
     expect(remaining).toEqual(polyline);
+  });
+});
+
+describe('pending visit boundary', () => {
+  it('alerts on confirmed exit and rearms on reentry', () => {
+    const initial = { inside: false, lastFixAt: 0, outsideFixes: 0 };
+    const entered = updateVisitBoundary(initial, 99, 12, 1000, false);
+    const firstOutside = updateVisitBoundary(entered.state, 102, 12, 2000, false);
+    expect(firstOutside.exited).toBe(false);
+    expect(updateVisitBoundary(firstOutside.state, 102, 12, 2000, false).exited).toBe(false);
+    const exited = updateVisitBoundary(firstOutside.state, 105, 12, 3000, false);
+    expect(exited.exited).toBe(true);
+    expect(updateVisitBoundary(exited.state, 120, 12, 4000, false).exited).toBe(false);
+    const reentered = updateVisitBoundary(exited.state, 98, 12, 5000, false);
+    expect(reentered.state.inside).toBe(true);
+  });
+
+  it('ignores weak readings and clears a partial exit while scanning', () => {
+    const inside = { inside: true, lastFixAt: 1000, outsideFixes: 1 };
+    expect(updateVisitBoundary(inside, 130, 60, 2000, false).state).toBe(inside);
+    expect(updateVisitBoundary(inside, 130, 12, 2000, true).state.outsideFixes).toBe(0);
+    expect(updateVisitBoundary(inside, 98, 12, 2000, false).state.outsideFixes).toBe(0);
   });
 });

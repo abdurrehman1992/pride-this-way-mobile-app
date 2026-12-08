@@ -6,7 +6,6 @@ import {
   Text,
   StyleSheet,
   Image,
-  Animated,
   ActivityIndicator,
 } from "react-native";
 import {
@@ -14,10 +13,11 @@ import {
   useCameraDevice,
   useCameraPermission,
 } from "react-native-vision-camera";
+import { SafeAreaView } from "react-native-safe-area-context";
 import { COLORS } from "../../constants/colors";
 import { FONT_FAMILY, FONT_SIZE } from "../../constants/fonts";
 import { CrossIcon } from "../../constants/icons";
-import { CameraIcon, DoneModalIcon } from "../../constants/images";
+import { DoneModalIcon } from "../../constants/images";
 import { CustomAlert } from "../../utils/CustomAlert";
 import {
   prefetchCapturedVerificationImage,
@@ -29,6 +29,13 @@ const TORCH_ON_BELOW_LUX = 15;
 const TORCH_OFF_ABOVE_LUX = 60;
 const DARK_CONFIRMATION_MS = 1200;
 const BRIGHT_CONFIRMATION_MS = 800;
+const CAPTURED_PREVIEW_HEIGHT = 250;
+
+type VerificationResult = boolean | { verified: boolean; reason?: string; retryable?: boolean };
+type LocationConfirmation = {
+  reason: string;
+  continueWithLocation: () => Promise<VerificationResult>;
+};
 
 type Props = {
   visible: boolean;
@@ -37,9 +44,8 @@ type Props = {
   referenceImageUrl?: string;
   onClose: () => void;
   onScanSuccess: (imageUri: string) =>
-    | boolean
-    | { verified: boolean; reason?: string; retryable?: boolean }
-    | Promise<boolean | { verified: boolean; reason?: string; retryable?: boolean }>;
+    | VerificationResult
+    | Promise<VerificationResult | ({ verified: false } & LocationConfirmation)>;
 };
 
 type StepType = "scan" | "confirm" | "success";
@@ -56,14 +62,17 @@ const ScanVerifyModal: React.FC<Props> = ({
   const [capturedImage, setCapturedImage] = useState<{ uri: string } | null>(null);
   const [isCapturing, setIsCapturing] = useState(false);
   const [canRetryVerification, setCanRetryVerification] = useState(false);
+  const eligiblePhotosRef = useRef(new Set<string>());
+  const [locationConfirmationReason, setLocationConfirmationReason] = useState<string | null>(null);
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const [torchEnabled, setTorchEnabled] = useState(false);
   const [cameraPreviewReady, setCameraPreviewReady] = useState(false);
-  const device = useCameraDevice("back");
+  const device = useCameraDevice("back", {
+    physicalDevices: ["ultra-wide-angle-camera", "wide-angle-camera", "telephoto-camera"],
+  });
   const { hasPermission, requestPermission } = useCameraPermission();
   const cameraRef = useRef<any>(null);
   const confirmInFlightRef = useRef(false);
-  const scanAnim = useRef(new Animated.Value(0)).current;
 
   /* eslint-disable no-bitwise */
   const encodeArrayBufferToBase64 = (buffer: ArrayBuffer) => {
@@ -144,6 +153,8 @@ const ScanVerifyModal: React.FC<Props> = ({
       setCameraPreviewReady(false);
       setCapturedImage(null);
       setCanRetryVerification(false);
+      eligiblePhotosRef.current.clear();
+      setLocationConfirmationReason(null);
       setStep("scan");
     }
   }, [visible]);
@@ -219,27 +230,6 @@ const ScanVerifyModal: React.FC<Props> = ({
       subscription.remove();
     };
   }, [device?.hasTorch, hasPermission, step, visible]);
-
-  useEffect(() => {
-    if (visible && step === "scan") {
-      const animation = Animated.loop(
-        Animated.sequence([
-          Animated.timing(scanAnim, {
-            toValue: 180,
-            duration: 2000,
-            useNativeDriver: true,
-          }),
-          Animated.timing(scanAnim, {
-            toValue: 0,
-            duration: 2000,
-            useNativeDriver: true,
-          }),
-        ])
-      );
-      animation.start();
-      return () => animation.stop();
-    }
-  }, [scanAnim, step, visible]);
 
   const handleScanPress = async () => {
     if (!cameraRef.current || !cameraPreviewReady) {
@@ -326,12 +316,27 @@ const ScanVerifyModal: React.FC<Props> = ({
     const verificationStartedAt = Date.now();
     try {
       setIsCapturing(true);
-      const verification = await onScanSuccess(capturedImage.uri);
-      const isVerified = typeof verification === 'boolean'
-        ? verification
-        : verification.verified;
+      const result = await onScanSuccess(capturedImage.uri);
+      let verification: VerificationResult = result;
+      let fallbackReason: string | null = null;
+      if (typeof result === 'object' && 'continueWithLocation' in result) {
+        eligiblePhotosRef.current.add(capturedImage.uri);
+        if (eligiblePhotosRef.current.size < 2) {
+          CustomAlert.alert(
+            'Please Retake the Photo',
+            result.reason,
+            [{ text: 'Retake Photo', onPress: handleConfirmNo }],
+          );
+          return;
+        }
+        fallbackReason = result.reason;
+        verification = await result.continueWithLocation();
+      }
+
+      const isVerified = typeof verification === 'boolean' ? verification : verification.verified;
       if (!isVerified) {
         const retryable = typeof verification === 'object' && verification.retryable;
+        if (!retryable && !fallbackReason) eligiblePhotosRef.current.clear();
         setCanRetryVerification(Boolean(retryable));
         CustomAlert.alert(
           retryable ? 'Verification Temporarily Unavailable' : 'Verification Failed',
@@ -356,6 +361,7 @@ const ScanVerifyModal: React.FC<Props> = ({
         return;
       }
       setCanRetryVerification(false);
+      setLocationConfirmationReason(fallbackReason);
       setStep("success");
     } catch (error) {
       // Technical failures (AI service, network, saving progress) are logged,
@@ -391,6 +397,7 @@ const ScanVerifyModal: React.FC<Props> = ({
   };
 
   const handleClose = () => {
+    if (confirmInFlightRef.current) return;
     setTorchEnabled(false);
     onClose();
   };
@@ -404,76 +411,53 @@ const ScanVerifyModal: React.FC<Props> = ({
       statusBarTranslucent={true}
       onRequestClose={handleClose}
     >
-      <View style={styles.overlay}>
+      <View style={step === "scan" ? styles.scanScreen : styles.overlay}>
         {step === "scan" && (
-          <View style={styles.card}>
-            <View style={styles.imageWrapper}>
-              <Image
-                source={CameraIcon}
-                style={styles.image}
-                resizeMode="contain"
-              />
-              {/* <VisionCameraIcon width={83.11} height={83.11} 
-                style={styles.image}
-              /> */}
+          <SafeAreaView style={styles.scanScreen}>
+            <View style={styles.scanHeader}>
+              <Text style={[styles.title, styles.scanTitle]}>Scan to Verify Your Visit</Text>
+              <Text style={styles.scanHint}>
+                Keep {title || "the landmark"} in frame.
+              </Text>
             </View>
-            <ActionTouchable style={styles.closeBtn} onPress={handleClose}>
-              <CrossIcon width={12.43} height={12.43} />
-            </ActionTouchable>
-            <Text style={styles.title}>Scan to Verify Your Visit</Text>
-            <Text style={styles.description}>
-              Scan a specific landmark or image to verify your visit to {title || "this location"}.
-            </Text>
             <View style={styles.scanContainer}>
-              <View style={styles.innerFrame}>
-                <View style={styles.cameraWrapper}>
-                  {device && hasPermission ? (
-                    <Camera
-                      ref={cameraRef}
-                      style={StyleSheet.absoluteFill}
-                      device={device}
-                      isActive={visible && step === "scan"}
-                      // Some Android devices incorrectly advertise low-light
-                      // boost. It throws during native camera configuration,
-                      // so night capture intentionally uses the flash only.
-                      // Do not send a torch command until the preview itself
-                      // is active; CameraX cancels commands before that point.
-                      torch={cameraPreviewReady ? (torchEnabled ? "on" : "off") : undefined}
-                      onPreviewStarted={() => setCameraPreviewReady(true)}
-                      onPreviewStopped={() => setCameraPreviewReady(false)}
-                      photo={true}
-                      photoQualityBalance="speed"
-                    />
-                  ) : (
-                    <View style={styles.cameraFallback}>
-                      <Text style={{ color: COLORS.WHITE, fontSize: FONT_SIZE.CARD_TEXT, textAlign: 'center' }}>
-                        {permissionError || 'Camera not available on this device.'}
-                      </Text>
-                    </View>
-                  )}
-                </View>
-                <Animated.View
-                  style={[
-                    styles.scanLine,
-                    { transform: [{ translateY: scanAnim }] },
-                  ]}
+              {device && hasPermission ? (
+                <Camera
+                  ref={cameraRef}
+                  style={StyleSheet.absoluteFill}
+                  device={device}
+                  isActive={visible && step === "scan"}
+                  // Some Android devices incorrectly advertise low-light
+                  // boost. It throws during native camera configuration,
+                  // so night capture intentionally uses the flash only.
+                  // Do not send a torch command until the preview itself
+                  // is active; CameraX cancels commands before that point.
+                  torch={cameraPreviewReady ? (torchEnabled ? "on" : "off") : undefined}
+                  onPreviewStarted={() => setCameraPreviewReady(true)}
+                  onPreviewStopped={() => setCameraPreviewReady(false)}
+                  enableZoomGesture
+                  zoom={device.minZoom}
+                  resizeMode="contain"
+                  photo={true}
+                  photoQualityBalance="speed"
                 />
-              </View>
-              <View style={[styles.corner, styles.topLeft]} />
-              <View style={[styles.corner, styles.topRight]} />
-              <View style={[styles.corner, styles.bottomLeft]} />
-              <View style={[styles.corner, styles.bottomRight]} />
+              ) : (
+                <View style={styles.cameraFallback}>
+                  <Text style={{ color: COLORS.WHITE, fontSize: FONT_SIZE.CARD_TEXT, textAlign: 'center' }}>
+                    {permissionError || 'Camera not available on this device.'}
+                  </Text>
+                </View>
+              )}
             </View>
-
-            <View style={styles.buttonRow}>
+            <View style={[styles.buttonRow, styles.scanControls]}>
               <ActionTouchable style={styles.cancelBtn} onPress={handleClose}>
-                <Text style={styles.cancelText}>Cancel</Text>
+                <Text style={styles.scanText}>Cancel</Text>
               </ActionTouchable>
               <ActionTouchable style={styles.scanBtn} onPress={handleScanPress}>
                 <Text style={styles.scanText}>Scan</Text>
               </ActionTouchable>
             </View>
-          </View>
+          </SafeAreaView>
         )}
         {step === "confirm" && (
           <View style={styles.card}>
@@ -484,7 +468,7 @@ const ScanVerifyModal: React.FC<Props> = ({
                     capturedImage?.uri ? { uri: capturedImage.uri } : capturedImage
                   }
                   style={styles.capturedImage}
-                  resizeMode="cover"
+                  resizeMode="contain"
                   // onError={(error) => console.log("Image error:", error)}
                   // onLoad={() => console.log("Image loaded successfully")}
                 />
@@ -492,11 +476,8 @@ const ScanVerifyModal: React.FC<Props> = ({
             )}
             <ActionTouchable
               style={styles.closeBtn}
-              onPress={() => {
-                setCapturedImage(null);
-                setCanRetryVerification(false);
-                setStep("scan");
-              }}
+              disabled={isCapturing}
+              onPress={handleConfirmNo}
             >
               <CrossIcon width={12.43} height={12.43} />
             </ActionTouchable>
@@ -520,7 +501,9 @@ const ScanVerifyModal: React.FC<Props> = ({
                 {isCapturing ? (
                   <ActivityIndicator color="#FFFFFF" />
                 ) : (
-                  <Text style={styles.scanText}>{canRetryVerification ? 'Retry Verification' : 'Confirm'}</Text>
+                  <Text style={styles.scanText}>
+                    {canRetryVerification ? 'Retry Verification' : 'Confirm'}
+                  </Text>
                 )}
               </ActionTouchable>
             </View>
@@ -540,7 +523,11 @@ const ScanVerifyModal: React.FC<Props> = ({
             </ActionTouchable>
             <Text style={styles.title}>Visit Confirmed!</Text>
             <Text style={styles.description}>
-              You earned +{successPoints} points for this location! Keep exploring to unlock more rewards and badges.
+              {locationConfirmationReason
+                ? `${locationConfirmationReason} We confirmed your visit because you were within 100 meters.`
+                : 'Your visit was confirmed.'}
+              {successPoints > 0 ? ` You earned +${successPoints} points.` : ''}
+              {locationConfirmationReason ? ' You can continue to your next stop.' : ''}
             </Text>
             <ActionTouchable style={styles.fullWidthBtn} onPress={handleBackToTour}>
               <Text style={styles.scanText}>Back to Tour</Text>
@@ -578,13 +565,14 @@ const styles = StyleSheet.create({
   },
   image: { width: 90, height: 90 },
   capturedImage: {
-    width: 100,
-    height: 100,
+    width: "100%",
+    height: CAPTURED_PREVIEW_HEIGHT,
     borderRadius: 16,
     borderWidth: 3,
     borderColor: COLORS.SCAN_BORDER,
   },
   capturedImageContainer: {
+    width: "100%",
     marginTop: 20,
     marginBottom: 20,
     alignItems: "center",
@@ -606,78 +594,38 @@ const styles = StyleSheet.create({
     fontFamily: FONT_FAMILY.InterTight_Regular,
     width: 300,
   },
+  scanScreen: {
+    flex: 1,
+    backgroundColor: "#000",
+  },
+  scanHeader: {
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    alignItems: "center",
+  },
+  scanTitle: {
+    color: COLORS.WHITE,
+  },
+  scanHint: {
+    color: COLORS.WHITE,
+    fontFamily: FONT_FAMILY.InterTight_Regular,
+    marginTop: 4,
+    textAlign: "center",
+  },
   scanContainer: {
-    marginTop: 30,
-    width: 260,
-    height: 200,
-    position: "relative",
-  },
-  innerFrame: {
+    flex: 1,
     width: "100%",
-    height: "100%",
-    backgroundColor: "rgba(54, 165, 141, 0.05)",
-    overflow: "hidden",
-    borderRadius: 12,
-    position: 'relative',
-    borderWidth: 1,
-    borderColor: 'rgba(54, 165, 141, 0.1)',
   },
-  cameraWrapper: {
-    ...StyleSheet.absoluteFill,
-    zIndex: -1,
+  scanControls: {
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    marginTop: 0,
   },
   cameraFallback: {
     flex: 1,
     backgroundColor: "#000",
     justifyContent: "center",
     alignItems: "center",
-  },
-  scanLine: {
-    width: "100%",
-    height: 4,
-    backgroundColor: COLORS.SCAN_BORDER,
-    shadowColor: COLORS.SCAN_BORDER,
-    shadowOffset: { width: 0, height: 10 },
-    shadowOpacity: 0.8,
-    shadowRadius: 12,
-
-    elevation: 20,
-    borderRadius: 2,
-  },
-  corner: {
-    position: "absolute",
-    width: 45,
-    height: 45,
-    borderColor: COLORS.SCAN_BORDER,
-    borderWidth: 6,
-  },
-  topLeft: {
-    top: 0,
-    left: 0,
-    borderBottomWidth: 0,
-    borderRightWidth: 0,
-    borderTopLeftRadius: 15,
-  },
-  topRight: {
-    top: 0,
-    right: 0,
-    borderBottomWidth: 0,
-    borderLeftWidth: 0,
-    borderTopRightRadius: 15,
-  },
-  bottomLeft: {
-    bottom: 0,
-    left: 0,
-    borderTopWidth: 0,
-    borderRightWidth: 0,
-    borderBottomLeftRadius: 15,
-  },
-  bottomRight: {
-    bottom: 0,
-    right: 0,
-    borderTopWidth: 0,
-    borderLeftWidth: 0,
-    borderBottomRightRadius: 15,
   },
   buttonRow: {
     flexDirection: "row",

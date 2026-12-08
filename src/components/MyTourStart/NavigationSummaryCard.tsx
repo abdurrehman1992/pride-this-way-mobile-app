@@ -1,6 +1,6 @@
 import ActionTouchable from "../common/ActionTouchable";
 import React from 'react';
-import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, type LayoutChangeEvent, StyleSheet, Text, View } from 'react-native';
 
 import { COLORS } from '../../constants/colors';
 import { FONT_FAMILY } from '../../constants/fonts';
@@ -33,6 +33,8 @@ type Props = {
   errorMessage?: string;
   onRetry?: () => void;
   bottomInset?: number;
+  compact?: boolean;
+  onLayout?: (event: LayoutChangeEvent) => void;
 };
 
 const NavigationSummaryCard: React.FC<Props> = ({
@@ -47,20 +49,24 @@ const NavigationSummaryCard: React.FC<Props> = ({
   errorMessage,
   onRetry,
   bottomInset = 0,
+  compact = false,
+  onLayout,
 }) => (
   <View
+    onLayout={onLayout}
     style={[
       styles.wrapper,
+      compact && styles.compactWrapper,
       {
-        minHeight: 176 + bottomInset,
+        minHeight: (compact ? 112 : 176) + bottomInset,
         paddingBottom: Math.max(8, bottomInset + 5),
       },
     ]}
   >
-    <View style={styles.navigationData}>
+    <View style={[styles.navigationData, compact && styles.compactData]}>
       {arrivalTime && remainingDurationSeconds !== undefined && remainingDistanceMeters !== undefined ? (
         <>
-          <Text style={styles.summaryHeading}>TOTAL TOUR REMAINING</Text>
+          {!compact && <Text style={styles.summaryHeading}>TOTAL TOUR REMAINING</Text>}
           <View style={styles.metricsRow}>
             <View style={styles.metricBlock}>
               <Text style={styles.metricLabel}>TOTAL TIME LEFT</Text>
@@ -112,7 +118,7 @@ const NavigationSummaryCard: React.FC<Props> = ({
       activeOpacity={0.85}
       disabled={isPausing}
       onPress={onPause}
-      style={[styles.pauseButton, isPausing && styles.pauseButtonDisabled]}
+      style={[styles.pauseButton, compact && styles.compactPause, isPausing && styles.pauseButtonDisabled]}
     >
       {isPausing ? (
         <View style={styles.pauseContent}>
@@ -149,6 +155,9 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 5 },
     elevation: 10,
   },
+  compactWrapper: { paddingTop: 5, paddingHorizontal: 12 },
+  compactData: { minHeight: 0 },
+  compactPause: { height: 34, marginTop: 4 },
   navigationData: {
     minHeight: 102,
     alignSelf: 'stretch',

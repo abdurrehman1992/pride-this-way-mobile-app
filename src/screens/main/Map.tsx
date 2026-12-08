@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Dimensions,
+  Image,
   Keyboard,
   Modal,
   Pressable,
@@ -12,14 +13,9 @@ import {
   View,
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
-import Mapbox, {
-  type FillLayerStyle,
-  type LineLayerStyle,
-  type SymbolLayerStyle,
-} from '@rnmapbox/maps';
+import Mapbox from '@rnmapbox/maps';
 import Geolocation, { type GeolocationResponse } from '@react-native-community/geolocation';
 import Config from 'react-native-config';
-import type { FeatureCollection, Polygon } from 'geojson';
 import EventDetailModal from '../../components/modals/EventDetailModal';
 import TopHeader from '../../components/Home/TopHeader';
 import { COLORS } from '../../constants/colors';
@@ -28,8 +24,8 @@ import { FONT_FAMILY } from '../../constants/fonts';
 import {
   CrossIcon,
   SearchIcon,
+  EventIcon,
   PodcastEvent,
-  PrideEvent,
   CalendarIcon,
   CreatedTourLocationIcon,
 } from '../../constants/icons';
@@ -42,7 +38,10 @@ import {
 import { isPodcastEvent } from '../../utils/eventHelpers';
 import { requestLocationPermission } from '../../utils/location';
 
-const BG_MATCH = '#DCEAF7';
+const MAP_SCREEN_BACKGROUND = '#EAF2F8';
+const GLOBE_BACKGROUND = '#294963';
+const PRIDE_EVENT_COLOR = '#C33762';
+const PODCAST_EVENT_COLOR = '#604CC7';
 const INITIAL_CAMERA_CENTER: [number, number] = [-18, 18];
 const INITIAL_CAMERA_ZOOM = 0.8;
 const SEARCH_DEBOUNCE_MS = 350;
@@ -116,86 +115,13 @@ const computeFitCamera = (
   return { center, zoom };
 };
 
-const PRIDE_BANDS: { color: string; minLon: number; maxLon: number }[] = [
-  { color: '#FF5C0A', minLon: -180, maxLon: -120 },
-  { color: '#F39A22', minLon: -120, maxLon: -60 },
-  { color: '#FFE100', minLon: -60, maxLon: -20 },
-  { color: '#95D600', minLon: -20, maxLon: 20 },
-  { color: '#31C93A', minLon: 20, maxLon: 60 },
-  { color: '#249D78', minLon: 60, maxLon: 100 },
-  { color: '#3367CC', minLon: 100, maxLon: 140 },
-  { color: '#A11FD6', minLon: 140, maxLon: 180 },
-];
-
-const prideStripes: FeatureCollection<Polygon> = {
-  type: 'FeatureCollection',
-  features: PRIDE_BANDS.map((band) => ({
-    type: 'Feature',
-    properties: { color: band.color },
-    geometry: {
-      type: 'Polygon',
-      coordinates: [[
-        [band.minLon, -90],
-        [band.maxLon, -90],
-        [band.maxLon, 90],
-        [band.minLon, 90],
-        [band.minLon, -90],
-      ]],
-    },
-  })),
-};
-
-const prideFillStyle: FillLayerStyle = {
-  fillColor: ['get', 'color'],
-  fillOpacity: 1,
-};
-
-const landFillStyle: FillLayerStyle = {
-  fillColor: '#F4F6F8',
-  fillOpacity: 1,
-};
-
-const waterFillStyle: FillLayerStyle = {
-  fillColor: '#5BA4D4',
-  fillOpacity: 1,
-};
-
-const roadCasingStyle: LineLayerStyle = {
-  lineColor: '#FFFFFF',
-  lineWidth: ['interpolate', ['linear'], ['zoom'], 5, 0.8, 10, 2.5, 14, 5, 18, 10],
-  lineOpacity: 1,
-  lineCap: 'round',
-  lineJoin: 'round',
-};
-
-const roadFillStyle: LineLayerStyle = {
-  lineColor: '#C5CDD6',
-  lineWidth: ['interpolate', ['linear'], ['zoom'], 5, 0.4, 10, 1.6, 14, 3.2, 18, 7],
-  lineOpacity: 1,
-  lineCap: 'round',
-  lineJoin: 'round',
-};
-
-const placeLabelStyle: SymbolLayerStyle = {
-  textField: ['coalesce', ['get', 'name_en'], ['get', 'name'], ['get', 'name_fr']],
-  textSize: ['interpolate', ['linear'], ['zoom'], 2, 10, 6, 12, 10, 14, 14, 16],
-  textColor: '#1E293B',
-  textHaloColor: '#FFFFFF',
-  textHaloWidth: 2.5,
-  textHaloBlur: 0.35,
-  textAnchor: 'center',
-  textAllowOverlap: false,
-  textOptional: true,
-  textFont: ['DIN Pro Medium', 'Arial Unicode MS Regular'],
-  symbolSortKey: ['get', 'symbolrank'],
-};
-
-const atmosphereStyle = {
-  color: BG_MATCH,
-  highColor: BG_MATCH,
-  horizonBlend: 0,
-  spaceColor: BG_MATCH,
-  starIntensity: 0,
+const atmosphereStyle: NonNullable<React.ComponentProps<typeof Mapbox.Atmosphere>['style']> = {
+  color: '#F1FAFF',
+  highColor: '#BBDFF9',
+  range: [0.8, 10],
+  horizonBlend: 0.12,
+  spaceColor: GLOBE_BACKGROUND,
+  starIntensity: 0.18,
 };
 
 const normalizeText = (value?: string | null) => (value || '').trim().toLowerCase();
@@ -343,18 +269,31 @@ const declusterMarkers = (
   }));
 };
 
-const EventMarkerIcon = ({
-  event,
-  size = 71,
-}: {
-  event: FirebaseEvent;
-  size?: number;
-}) =>
-  isPodcastEvent(event) ? (
-    <PodcastEvent width={size} height={size} />
-  ) : (
-    <PrideEvent width={size} height={size} />
+const EventMarkerPhoto = ({ event }: { event: FirebaseEvent }) => {
+  const isPodcast = isPodcastEvent(event);
+  const coverImage = typeof event.coverImage === 'string' ? event.coverImage.trim() : '';
+  const [failedImage, setFailedImage] = useState('');
+  const categoryColor = isPodcast ? PODCAST_EVENT_COLOR : PRIDE_EVENT_COLOR;
+  const showPhoto = /^https:\/\//i.test(coverImage) && failedImage !== coverImage;
+
+  return (
+    <View style={styles.eventMarkerFrame} pointerEvents="none">
+      <View style={[styles.eventMarkerFace, isPodcast && styles.podcastMarkerFace]}>
+        {isPodcast ? <PodcastEvent width={29} height={34} /> : <EventIcon width={21} height={24} />}
+        {showPhoto && (
+          <Image
+            source={{ uri: coverImage }}
+            style={styles.eventMarkerImage}
+            resizeMode="cover"
+            onError={() => setFailedImage(coverImage)}
+            accessible={false}
+          />
+        )}
+      </View>
+      <View style={[styles.eventMarkerBadge, { backgroundColor: categoryColor }]} />
+    </View>
   );
+};
 
 const formatDateValue = (date: Date) => {
   const year = date.getFullYear();
@@ -386,10 +325,13 @@ const buildCalendarDays = (monthDate: Date) => {
 };
 
 const parseDateOnly = (value?: string | null) => {
-  if (!value) return null;
+  if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed) return null;
-  const parsed = new Date(trimmed);
+  // Date-only ISO strings otherwise parse as UTC and can land on the prior local day.
+  const parsed = new Date(
+    /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? `${trimmed}T00:00:00` : trimmed
+  );
   if (Number.isNaN(parsed.getTime())) return null;
   parsed.setHours(0, 0, 0, 0);
   return parsed;
@@ -585,28 +527,18 @@ const Map = () => {
   }, [filteredEvents, selectedLocation, mapLayout]);
 
   const mapEventMarkers = useMemo(() => {
-    // Only declutter once the user has focused a city. On the global globe view
-    // markers should stay in their real countries (and pushing hundreds apart by
-    // a pixel gap would scatter them across continents and be expensive).
-    if (!selectedLocation) {
+    // Preserve geographic positions on the world overview. A selected city
+    // still separates nearby markers when its initial fit is wider.
+    if (!selectedLocation && zoomLevel < MIN_DECLUSTER_ZOOM) {
       return filteredEvents.map((event) => ({
         event,
         coordinate: eventCoordinate(event),
       }));
     }
-    // If the user has zoomed out past the decluster threshold, render true
-    // coordinates (they'll overlap) instead of running the declusterer which
-    // can scatter points across the globe at very low zooms.
-    if (zoomLevel <= MIN_DECLUSTER_ZOOM) {
-      return filteredEvents.map((event) => ({ event, coordinate: eventCoordinate(event) }));
-    }
 
-    // Let the decluster zoom follow whichever zoom is larger: the live
-    // camera zoom (so markers converge as you zoom in) or the stable city-fit
-    // zoom (so positions remain stable while panning). Clamp into a safe range
-    // to avoid globe-scattering at very low zooms.
-    const rawDeclusterZoom = Math.max(zoomLevel, cityFit?.zoom ?? SINGLE_EVENT_ZOOM);
-    const declusterZoom = clamp(rawDeclusterZoom, MIN_DECLUSTER_ZOOM, MAX_FIT_ZOOM);
+    // Spread markers at the current zoom so their on-screen spacing matches
+    // the camera on small displays as well as larger ones.
+    const declusterZoom = clamp(zoomLevel, MIN_DECLUSTER_ZOOM, MAX_FIT_ZOOM);
 
     const declustered = declusterMarkers(filteredEvents, declusterZoom, MARKER_SEPARATION_PX);
 
@@ -622,7 +554,7 @@ const Map = () => {
         ? { event: marker.event, coordinate: eventCoordinate(marker.event) }
         : marker
     );
-  }, [filteredEvents, selectedLocation, cityFit, selectedEvent, zoomLevel]);
+  }, [filteredEvents, selectedLocation, selectedEvent, zoomLevel]);
 
 
 
@@ -695,7 +627,8 @@ const Map = () => {
   }, [currentLocation, mapReady, nativeMapReady, selectedLocation]);
   const openCalendar = useCallback((field: DateField) => {
     const currentValue = field === 'start' ? startDateFilter : endDateFilter;
-    const parsed = parseDateOnly(currentValue) || new Date();
+    const oppositeValue = field === 'start' ? endDateFilter : startDateFilter;
+    const parsed = parseDateOnly(currentValue || oppositeValue) || new Date();
     setActiveDateField(field);
     setCalendarMonth(new Date(parsed.getFullYear(), parsed.getMonth(), 1));
     setCalendarVisible(true);
@@ -775,7 +708,7 @@ const Map = () => {
 
   const calendarDays = useMemo(() => buildCalendarDays(calendarMonth), [calendarMonth]);
   const activeDateValue = activeDateField === 'start' ? startDateFilter : endDateFilter;
-  const selectedCalendarValue = parseDateOnly(activeDateValue);
+  const oppositeDateValue = activeDateField === 'start' ? endDateFilter : startDateFilter;
 
   const handleMarkerPress = useCallback(
     (event: FirebaseEvent) => {
@@ -1014,7 +947,7 @@ const Map = () => {
             >
               <Mapbox.MapView
                 style={styles.map}
-                styleURL={Mapbox.StyleURL.Light}
+                styleURL={Mapbox.StyleURL.Outdoors}
                 projection="globe"
                 logoEnabled={false}
                 attributionEnabled={false}
@@ -1045,59 +978,14 @@ const Map = () => {
                   }}
                 />
                 <Mapbox.Atmosphere style={atmosphereStyle} />
-                <Mapbox.ShapeSource id="prideStripes" shape={prideStripes}>
-                  <Mapbox.FillLayer
-                    id="prideStripesFill"
-                    style={prideFillStyle}
-                    belowLayerID="water"
-                  />
-                </Mapbox.ShapeSource>
-                <Mapbox.VectorSource
-                  id="composite"
-                  url="mapbox://mapbox.mapbox-streets-v8"
-                  existing
-                >
-                  <Mapbox.FillLayer
-                    id="customLandFill"
-                    sourceID="composite"
-                    sourceLayerID="landuse"
-                    style={landFillStyle}
-                    filter={['==', ['geometry-type'], 'Polygon']}
-                  />
-                  <Mapbox.FillLayer
-                    id="customWaterFill"
-                    sourceID="composite"
-                    sourceLayerID="water"
-                    style={waterFillStyle}
-                  />
-                  <Mapbox.LineLayer
-                    id="customRoadCasing"
-                    sourceID="composite"
-                    sourceLayerID="road"
-                    style={roadCasingStyle}
-                  />
-                  <Mapbox.LineLayer
-                    id="customRoadFill"
-                    sourceID="composite"
-                    sourceLayerID="road"
-                    style={roadFillStyle}
-                    aboveLayerID="customRoadCasing"
-                  />
-                  <Mapbox.SymbolLayer
-                    id="customPlaceLabels"
-                    sourceID="composite"
-                    sourceLayerID="place_label"
-                    style={placeLabelStyle}
-                    aboveLayerID="customRoadFill"
-                  />
-                </Mapbox.VectorSource>
-
                 {mapEventMarkers.map(({ event, coordinate }) => (
                   <Mapbox.MarkerView
                     key={event.id}
                     id={`map-event-${event.id}`}
                     coordinate={coordinate}
                     anchor={{ x: 0.5, y: 0.5 }}
+                    allowOverlap
+                    allowOverlapWithPuck
                   >
                     <TouchableOpacity
                       activeOpacity={0.85}
@@ -1106,7 +994,7 @@ const Map = () => {
                       onPress={() => handleMarkerPress(event)}
                       style={styles.eventMapMarker}
                     >
-                      <EventMarkerIcon event={event} size={48} />
+                      <EventMarkerPhoto event={event} />
                     </TouchableOpacity>
                   </Mapbox.MarkerView>
                 ))}
@@ -1121,10 +1009,7 @@ const Map = () => {
                     isSelected
                   >
                     <View style={styles.currentLocationMarker} pointerEvents="none">
-                      <View style={styles.currentLocationAvatar}>
-                        <View style={styles.currentLocationAvatarHead} />
-                        <View style={styles.currentLocationAvatarBody} />
-                      </View>
+                      <View style={styles.currentLocationDot} />
                     </View>
                   </Mapbox.MarkerView>
                 ) : null}
@@ -1169,15 +1054,20 @@ const Map = () => {
       </View>
 
       <View style={styles.legendCard}>
-        <View style={styles.legendRow}>
-          <PrideEvent width={24} height={24}/>
-          <Text style={styles.legendText}>Purple markers show Pride events.</Text>
-        </View>
-        <View style={styles.legendRow}>
-          <PodcastEvent height={24} width={24}/>
+        {eventsLoadedRef.current && (
           <Text style={styles.legendText}>
-            Blue markers show Podcast events.
+            {filteredEvents.length} {filteredEvents.length === 1 ? 'event' : 'events'} match your filters
           </Text>
+        )}
+        <View style={styles.legendRow}>
+          <View style={styles.legendItem}>
+            <View style={[styles.legendDot, { backgroundColor: PRIDE_EVENT_COLOR }]} />
+            <Text style={styles.legendText}>Pride event</Text>
+          </View>
+          <View style={styles.legendItem}>
+            <View style={[styles.legendDot, { backgroundColor: PODCAST_EVENT_COLOR }]} />
+            <Text style={styles.legendText}>Podcast</Text>
+          </View>
         </View>
       </View>
 
@@ -1235,16 +1125,19 @@ const Map = () => {
 
             <View style={styles.calendarGrid}>
               {calendarDays.map((date, index) => {
-                const isSelected =
-                  Boolean(date) &&
-                  Boolean(selectedCalendarValue) &&
-                  formatDateValue(date as Date) === formatDateValue(selectedCalendarValue as Date);
+                const dateValue = date ? formatDateValue(date) : '';
+                const isSelected = !!date && dateValue === activeDateValue;
+                const isOutsideRange = !!oppositeDateValue && (
+                  activeDateField === 'start'
+                    ? dateValue > oppositeDateValue
+                    : dateValue < oppositeDateValue
+                );
 
                 return (
                   <TouchableOpacity
                     key={`${date ? formatDateValue(date) : 'empty'}-${index}`}
                     activeOpacity={0.85}
-                    disabled={!date}
+                    disabled={!date || isOutsideRange}
                     style={[
                       styles.calendarDayCell,
                       isSelected && styles.calendarDayCellSelected,
@@ -1255,6 +1148,7 @@ const Map = () => {
                     <Text
                       style={[
                         styles.calendarDayText,
+                        isOutsideRange && styles.datePlaceholderText,
                         isSelected && styles.calendarDayTextSelected,
                         !date && styles.calendarDayTextEmpty,
                       ]}
@@ -1278,53 +1172,82 @@ export default Map;
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: BG_MATCH,
+    backgroundColor: MAP_SCREEN_BACKGROUND,
   },
   eventMapMarker: {
+    width: 54,
+    height: 54,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  eventMarkerFrame: {
+    width: 46,
+    height: 46,
+    padding: 2,
+    borderRadius: 23,
+    backgroundColor: COLORS.WHITE,
+    shadowColor: '#11263B',
+    shadowOpacity: 0.35,
+    shadowRadius: 5,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 5,
+  },
+  eventMarkerFace: {
+    flex: 1,
+    borderRadius: 21,
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#FFE3EC',
+  },
+  podcastMarkerFace: {
+    backgroundColor: '#EAE5FF',
+  },
+  eventMarkerImage: {
+    position: 'absolute',
+    width: '100%',
+    height: '100%',
+  },
+  eventMarkerBadge: {
+    position: 'absolute',
+    width: 14,
+    height: 14,
+    right: 0,
+    bottom: 0,
+    borderRadius: 7,
+    borderWidth: 2,
+    borderColor: COLORS.WHITE,
   },
   currentLocationMarker: {
-    width: 42,
-    height: 42,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(32, 113, 245, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.6)',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  currentLocationAvatar: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: COLORS.BUTTON_COLOR,
+  currentLocationDot: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: '#206DF4',
     borderWidth: 3,
     borderColor: COLORS.WHITE,
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowColor: COLORS.PRIMARY,
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 4 },
-    elevation: 8,
-  },
-  currentLocationAvatarHead: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: COLORS.WHITE,
-    marginTop: 1,
-  },
-  currentLocationAvatarBody: {
-    width: 16,
-    height: 8,
-    borderTopLeftRadius: 9,
-    borderTopRightRadius: 9,
-    borderBottomLeftRadius: 4,
-    borderBottomRightRadius: 4,
-    backgroundColor: COLORS.WHITE,
-    marginTop: 2,
+    shadowColor: '#143B82',
+    shadowOpacity: 0.28,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 4,
   },
   mapSection: {
     flex: 1,
-    backgroundColor: BG_MATCH,
+    backgroundColor: GLOBE_BACKGROUND,
+    marginTop: 10,
+    marginHorizontal: 12,
+    borderRadius: 22,
+    overflow: 'hidden',
   },
   controlsWrap: {
     marginHorizontal: 20,
@@ -1536,29 +1459,6 @@ const styles = StyleSheet.create({
     lineHeight: 28,
     fontFamily: FONT_FAMILY.InterTight_SemiBold,
   },
-  groupMarkerTapArea: {
-    minWidth: 24,
-    height: 34,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  groupMarkerRow: {
-    height: 24,
-    justifyContent: 'center',
-  },
-  groupMarkerBubble: {
-    position: 'absolute',
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    borderWidth: 3,
-    borderColor: COLORS.WHITE,
-    shadowColor: '#0A1B2A',
-    shadowOpacity: 0.24,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 4 },
-    elevation: 7,
-  },
   mapFallback: {
     flex: 1,
     justifyContent: 'center',
@@ -1570,42 +1470,26 @@ const styles = StyleSheet.create({
     fontFamily: FONT_FAMILY.InterTight_Medium,
   },
   legendCard: {
-    marginTop: 12,
-    marginBottom: 5,
-    marginHorizontal: 20,
-    paddingHorizontal: 18,
-
-    borderRadius: 24,
-
-  },
-  legendTitle: {
-    color: COLORS.TEXT_PRIMARY,
-    fontSize: 18,
-    fontFamily: FONT_FAMILY.InterTight_SemiBold,
-    marginBottom: 12,
+    marginHorizontal: 24,
+    paddingVertical: 8,
+    gap: 4,
   },
   legendRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 16,
+  },
+  legendItem: {
+    flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 6,
-    // gap: 6
+    gap: 6,
   },
   legendDot: {
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    marginTop: 3,
-    marginRight: 10,
-  },
-  legendDotRed: {
-    backgroundColor: '#F04452',
-  },
-  legendDotBlue: {
-    backgroundColor: '#1B84FF',
+    width: 9,
+    height: 9,
+    borderRadius: 4.5,
   },
   legendText: {
-    flex: 1,
-    // color: '#56616C',
     color: COLORS.TEXT_PRIMARY,
     fontSize: 14,
     lineHeight: 20,

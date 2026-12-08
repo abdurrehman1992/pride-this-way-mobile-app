@@ -193,6 +193,20 @@ class TourLocationModule(
   }
 
   @ReactMethod
+  fun getInboxNotifications(userId: String, promise: Promise) {
+    promise.resolve(TourLocationService.readInboxAlerts(reactContext, userId))
+  }
+
+  @ReactMethod
+  fun showMissedStopAlert(title: String, message: String, promise: Promise) {
+    try {
+      promise.resolve(TourLocationService.showMissedStopAlert(reactContext, title, message))
+    } catch (error: Exception) {
+      promise.reject("TOUR_MISSED_STOP_ALERT_FAILED", error)
+    }
+  }
+
+  @ReactMethod
   fun clearTaskRemovalState(promise: Promise) {
     try {
       reactContext

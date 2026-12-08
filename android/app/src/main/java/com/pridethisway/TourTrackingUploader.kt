@@ -258,6 +258,8 @@ object TourTrackingUploader {
     }
   }
 
+  fun currentUserId(context: Context): String? = currentSession(context)?.userId
+
   private fun currentSession(context: Context): Session? {
     if (!sessionLoaded) {
       session = readSession(context)

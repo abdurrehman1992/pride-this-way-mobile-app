@@ -194,11 +194,11 @@ const CreateTour: React.FC = () => {
         if (recommendationsSnapshot.length === 0) return;
         const tourNameSnapshot = nameOverride?.trim() || recommendationsSnapshot[0]?.route?.name || '';
         const cityLabel =
+            selectedLocation ||
+            locationSearch ||
             [recommendationsSnapshot[0]?.route?.city_name, recommendationsSnapshot[0]?.route?.country]
                 .filter(Boolean)
-                .join(', ') ||
-            selectedLocation ||
-            locationSearch;
+                .join(', ');
 
         tourNavigationInFlight.current = true;
         pendingSuggestionNavigationRef.current = {
@@ -265,7 +265,7 @@ const CreateTour: React.FC = () => {
 
             <LocationModal
                 visible={modals.location}
-                title="Select Your Location"
+                title="Select Your City Location"
                 locations={locationSuggestions}
                 cityOnlyResults
                 searchValue={locationSearch}

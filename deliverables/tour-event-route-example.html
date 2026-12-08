@@ -1,0 +1,45 @@
+<div id="tour-event-route-example">
+  <h2>My Tour map · Example</h2>
+  <div class="route-key">
+    <span><b class="route-mark active"></b>Route to next stop</span>
+    <span><b class="route-mark later"></b>Later route</span>
+  </div>
+  <div class="tour-map">
+    <svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="Location 1 is already visited. The red dashed route runs from your location to Event 1, the next stop. The later route continues to Event 2, Location 2, Event 3, Location 3, Event 4, Event 5, and Location 4.">
+      <path class="streets" d="M5 24H94 M5 51H94 M5 78H94 M22 10V91 M52 10V91 M82 10V91 M5 37H94 M5 65H94 M37 10V91 M67 10V91"/>
+      <path class="later-line" d="M52 24H79Q82 24 82 27V48Q82 51 79 51H25Q22 51 22 54V75Q22 78 25 78H82"/>
+      <path class="active-line" d="M37 24H52"/>
+    </svg>
+    <span class="stop you" style="--x:37%;--y:24%"><b></b><span>You</span></span>
+    <span class="stop place visited" style="--x:22%;--y:24%"><b></b><span>Location 1<br>Visited</span></span>
+    <span class="stop event next" style="--x:52%;--y:24%"><b></b><span>Event 1<br>Next stop</span></span>
+    <span class="stop event" style="--x:82%;--y:24%"><b></b><span>Event 2</span></span>
+    <span class="stop place" style="--x:82%;--y:51%"><b></b><span>Location 2</span></span>
+    <span class="stop event" style="--x:52%;--y:51%"><b></b><span>Event 3</span></span>
+    <span class="stop place" style="--x:22%;--y:51%"><b></b><span>Location 3</span></span>
+    <span class="stop event" style="--x:22%;--y:78%"><b></b><span>Event 4</span></span>
+    <span class="stop event" style="--x:52%;--y:78%"><b></b><span>Event 5</span></span>
+    <span class="stop place" style="--x:82%;--y:78%"><b></b><span>Location 4</span></span>
+  </div>
+</div>
+<style>
+  #tour-event-route-example { color: var(--foreground); }
+  #tour-event-route-example .route-key { display: flex; flex-wrap: wrap; gap: .5em 1.25em; margin-top: .6em; }
+  #tour-event-route-example .route-key span { display: inline-flex; align-items: center; gap: .5em; }
+  #tour-event-route-example .route-mark { width: 1.5em; border-top: 3px dashed var(--red); }
+  #tour-event-route-example .later { opacity: .48; }
+  #tour-event-route-example .tour-map { position: relative; height: 300px; }
+  #tour-event-route-example svg { width: 100%; height: 100%; }
+  #tour-event-route-example path { fill: none; vector-effect: non-scaling-stroke; stroke-linecap: round; }
+  #tour-event-route-example .streets { stroke: var(--border); stroke-width: 1.5; }
+  #tour-event-route-example .active-line { stroke: var(--red); stroke-width: 5; stroke-dasharray: 8 8; }
+  #tour-event-route-example .later-line { stroke: var(--red); stroke-opacity: .48; stroke-width: 4; stroke-dasharray: 7 8; }
+  #tour-event-route-example .stop { position: absolute; top: var(--y); left: var(--x); transform: translate(-50%, -8px); display: grid; justify-items: center; gap: 5px; white-space: nowrap; text-align: center; }
+  #tour-event-route-example .stop b { width: 16px; height: 16px; box-sizing: border-box; border: 2px solid var(--background); background: var(--blue); border-radius: 50%; }
+  #tour-event-route-example .stop span { border-radius: 4px; background: var(--background); padding: 0 3px; }
+  #tour-event-route-example .event b { border-radius: 3px; background: var(--purple); transform: rotate(45deg); }
+  #tour-event-route-example .you b { background: var(--background); border-color: var(--blue); }
+  #tour-event-route-example .next span { font-weight: 500; }
+  #tour-event-route-example .visited b { background: var(--green); }
+  #tour-event-route-example .you span { position: absolute; bottom: 21px; }
+</style>
